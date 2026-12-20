@@ -12,11 +12,12 @@ Usage:
       --name <folder>      Folder name (default: the model's name)
       --first              Before everything that is still waiting
       --existing           Use a folder that already has files (keeps those that check out)
-      --keep-updated       Look for new versions twice a day and download them
+      --updates <choice>   When a new version comes out: replace, keep-old or off (default off)
   ai-downloader-cli apps                         Show the apps that run models offline
   ai-downloader-cli add-app <name> [options]     Download an app and keep it up to date
       --platforms <a,b>    windows, linux and/or mac (default: this computer)
-      --no-updates         Download it once only
+      --updates <choice>   When a new version comes out: replace (default), keep-old or off
+  ai-downloader-cli set-updates <name> <choice>  Change that later
   ai-downloader-cli update                       Look for new versions now
   ai-downloader-cli apps-folder [path]           Show or change where apps go
   ai-downloader-cli pause | resume               Pause or carry on
@@ -48,8 +49,12 @@ fn run() -> Result<()> {
             let Some(url) = arg(1) else { bail!("Which link?") };
             let wanted: Vec<String> =
                 option("--files").map(|f| f.split(',').map(|s| s.trim().to_string()).collect()).unwrap_or_default();
-            let keep = args.iter().any(|a| a == "--keep-updated");
-            let item = mcp::prepare(&ai_downloader::runtime(), &url, &wanted, option("--name"), keep)?;
+            let mut mode = option("--updates").map(|m| store::Mode::parse(&m)).transpose()?;
+            if args.iter().any(|a| a == "--keep-updated") {
+                mode = Some(store::Mode::Replace);
+            }
+            let mode = mode.filter(|m| *m != store::Mode::Off);
+            let item = mcp::prepare(&ai_downloader::runtime(), &url, &wanted, option("--name"), mode)?;
             let name = item.name.clone();
             store::add(item, args.iter().any(|a| a == "--first"), args.iter().any(|a| a == "--existing"))?;
             println!("Added {name}.");
@@ -60,8 +65,17 @@ fn run() -> Result<()> {
             let platforms: Vec<String> = option("--platforms")
                 .map(|p| p.split(',').map(|s| s.trim().to_lowercase()).collect())
                 .unwrap_or_else(|| vec![ai_downloader::apps::this_platform().to_string()]);
-            let keep = !args.iter().any(|a| a == "--no-updates");
-            println!("{}", mcp::add_app(&ai_downloader::runtime(), &name, &platforms, keep)?);
+            let mut mode = option("--updates").map(|m| store::Mode::parse(&m)).transpose()?.unwrap_or_default();
+            if args.iter().any(|a| a == "--no-updates") {
+                mode = store::Mode::Off;
+            }
+            println!("{}", mcp::add_app(&ai_downloader::runtime(), &name, &platforms, mode)?);
+        }
+        Some("set-updates") => {
+            let (Some(name), Some(mode)) = (arg(1), arg(2)) else { bail!("Usage: set-updates <name> replace|keep-old|off") };
+            let mode = store::Mode::parse(&mode)?;
+            store::set_update_mode(&name, mode)?;
+            println!("{name}: {}.", mode.label().to_lowercase());
         }
         Some("update") => {
             let news = ai_downloader::runtime().block_on(ai_downloader::updates::check(true))?;

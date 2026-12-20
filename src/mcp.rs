@@ -65,6 +65,8 @@ pub fn handle(rt: &tokio::runtime::Runtime, msg: &Value) -> Option<Value> {
 
 fn tools() -> Value {
     let link = json!({"type": "string", "description": format!("A link to a model: {}", sources::SITES)});
+    let updates_param = json!({"type": "string", "enum": ["replace", "keep_old", "off"],
+        "description": "What happens when a new version comes out (looked for every 12 hours): replace = download it and remove the old version, keep_old = download it and keep the old versions in an older/<date> folder, off = nothing. Default: off for models, replace for apps."});
     json!([
         {"name": "list_downloads", "title": "List downloads", "description": "Shows every download with its progress, speed and time left, and the free disk space.",
          "inputSchema": {"type": "object", "properties": {}}, "annotations": {"readOnlyHint": true}},
@@ -76,7 +78,7 @@ fn tools() -> Value {
             "files": {"type": "array", "items": {"type": "string"}, "description": "File paths or patterns such as \"*Q4_K_M*\". Leave out to get every file."},
             "name": {"type": "string", "description": "Folder name. Leave out to use the model's name."},
             "first": {"type": "boolean", "description": "Download it before everything that is still waiting."},
-            "keep_updated": {"type": "boolean", "description": "Look for new versions twice a day and download them by themselves."}
+            "updates": updates_param.clone()
          }, "required": ["url"]}, "annotations": {"openWorldHint": true}},
         {"name": "list_apps", "title": "List apps", "description": "Lists programs that run AI models offline (Ollama, LM Studio, llama.cpp, ...) that can be downloaded and kept up to date.",
          "inputSchema": {"type": "object", "properties": {}}, "annotations": {"readOnlyHint": true}},
@@ -84,8 +86,13 @@ fn tools() -> Value {
          "inputSchema": {"type": "object", "properties": {
             "name": {"type": "string", "description": "The app's name from list_apps."},
             "platforms": {"type": "array", "items": {"type": "string", "enum": ["windows", "linux", "mac"]}, "description": "Which systems to download it for. Leave out for this computer's system."},
-            "keep_updated": {"type": "boolean", "description": "Default true."}
+            "updates": updates_param
          }, "required": ["name"]}, "annotations": {"openWorldHint": true}},
+        {"name": "set_updates", "title": "Choose what happens with new versions", "description": "Changes what happens when a new version of a download or app comes out.",
+         "inputSchema": {"type": "object", "properties": {
+            "name": {"type": "string"},
+            "updates": {"type": "string", "enum": ["replace", "keep_old", "off"]}
+         }, "required": ["name", "updates"]}, "annotations": {"idempotentHint": true}},
         {"name": "check_updates", "title": "Look for new versions", "description": "Looks now for new versions of everything that is kept up to date, and downloads them.",
          "inputSchema": {"type": "object", "properties": {}}, "annotations": {"openWorldHint": true}},
         {"name": "pause_downloads", "title": "Pause", "description": "Pauses all downloads. Finished files are kept and partly downloaded files carry on later.",
@@ -110,8 +117,8 @@ fn call(rt: &tokio::runtime::Runtime, tool: &str, a: Value) -> Result<String> {
                 .as_array()
                 .map(|v| v.iter().filter_map(|s| s.as_str().map(String::from)).collect())
                 .unwrap_or_default();
-            let keep = a["keep_updated"].as_bool().unwrap_or(false);
-            let item = prepare(rt, &text("url").unwrap_or_default(), &wanted, text("name"), keep)?;
+            let mode = text("updates").map(|m| store::Mode::parse(&m)).transpose()?.filter(|m| *m != store::Mode::Off);
+            let item = prepare(rt, &text("url").unwrap_or_default(), &wanted, text("name"), mode)?;
             let (name, size) = (item.name.clone(), item.size());
             let dir = store::item_dir(&store::config()?, &item);
             store::add(item, a["first"].as_bool().unwrap_or(false), false)?;
@@ -124,7 +131,13 @@ fn call(rt: &tokio::runtime::Runtime, tool: &str, a: Value) -> Result<String> {
                 .as_array()
                 .map(|v| v.iter().filter_map(|s| s.as_str().map(String::from)).collect())
                 .unwrap_or_else(|| vec![apps::this_platform().to_string()]);
-            add_app(rt, &name, &platforms, a["keep_updated"].as_bool().unwrap_or(true))
+            let mode = text("updates").map(|m| store::Mode::parse(&m)).transpose()?.unwrap_or_default();
+            add_app(rt, &name, &platforms, mode)
+        }
+        "set_updates" => {
+            let (name, mode) = (text("name").unwrap_or_default(), store::Mode::parse(&text("updates").unwrap_or_default())?);
+            store::set_update_mode(&name, mode)?;
+            Ok(format!("{name}: {}.", mode.label().to_lowercase()))
         }
         "check_updates" => {
             let news = rt.block_on(updates::check(true))?;
@@ -153,7 +166,7 @@ pub fn prepare(
     url: &str,
     wanted: &[String],
     name: Option<String>,
-    keep_updated: bool,
+    updates: Option<store::Mode>,
 ) -> Result<Item> {
     let found = rt.block_on(sources::inspect(url))?;
     let files = if wanted.is_empty() {
@@ -168,8 +181,9 @@ pub fn prepare(
         sources::pick(&found.files, wanted)?
     };
     let gguf = files.iter().any(|f| f.path.to_lowercase().ends_with(".gguf"));
-    let update = keep_updated.then(|| store::Update {
+    let update = updates.map(|mode| store::Update {
         sources: vec![store::Source { link: url.trim().into(), patterns: wanted.to_vec(), folder: String::new() }],
+        mode,
     });
     Ok(Item {
         name: name.unwrap_or(found.name),
@@ -183,13 +197,13 @@ pub fn prepare(
 }
 
 /// Shared by MCP and the command line.
-pub fn add_app(rt: &tokio::runtime::Runtime, name: &str, platforms: &[String], keep_updated: bool) -> Result<String> {
+pub fn add_app(rt: &tokio::runtime::Runtime, name: &str, platforms: &[String], mode: store::Mode) -> Result<String> {
     let Some(app) = apps::find(name) else { bail!("There is no app called {name:?}.\n\n{}", apps_text()) };
     let platforms: Vec<&str> = platforms.iter().map(String::as_str).collect();
     if let Some(bad) = platforms.iter().find(|p| !apps::PLATFORMS.iter().any(|(id, _)| id == *p)) {
         bail!("Unknown system {bad:?}: use windows, linux or mac.");
     }
-    let item = rt.block_on(apps::prepare(app, &platforms, keep_updated))?;
+    let item = rt.block_on(apps::prepare(app, &platforms, mode))?;
     let (size, dir) = (item.size(), store::item_dir(&store::config()?, &item));
     store::add(item, true, true)?;
     Ok(format!(
@@ -198,7 +212,11 @@ pub fn add_app(rt: &tokio::runtime::Runtime, name: &str, platforms: &[String], k
         human_size(size),
         platforms.join(", "),
         dir.display(),
-        if keep_updated { " and is kept up to date" } else { "" }
+        match mode {
+            store::Mode::Replace => " and is kept up to date",
+            store::Mode::KeepOld => " and is kept up to date; old versions are kept in older/",
+            store::Mode::Off => "",
+        }
     ))
 }
 
@@ -272,7 +290,7 @@ mod tests {
         assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
         assert!(handle(&rt, &json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).is_none());
         let list = handle(&rt, &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 9);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 10);
         let bad = handle(&rt, &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "nope"}})).unwrap();
         assert_eq!(bad["result"]["isError"], true);
         assert_eq!(handle(&rt, &json!({"jsonrpc": "2.0", "id": 4, "method": "x"})).unwrap()["error"]["code"], -32601);

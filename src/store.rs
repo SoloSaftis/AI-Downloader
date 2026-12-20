@@ -33,9 +33,54 @@ pub struct Source {
     pub folder: String,
 }
 
+/// What happens when a new version comes out.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    /// Download it, then remove the old version.
+    #[default]
+    Replace,
+    /// Download it, and move the old version into `older/<date>/`.
+    KeepOld,
+    /// Do not look for new versions.
+    Off,
+}
+
+impl Mode {
+    pub const ALL: [Mode; 3] = [Mode::Replace, Mode::KeepOld, Mode::Off];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Mode::Replace => "Download it and replace the old version",
+            Mode::KeepOld => "Download it and keep the old versions too",
+            Mode::Off => "Don't look for new versions",
+        }
+    }
+
+    /// The word used on the command line and over MCP.
+    pub fn word(self) -> &'static str {
+        match self {
+            Mode::Replace => "replace",
+            Mode::KeepOld => "keep_old",
+            Mode::Off => "off",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Mode> {
+        match s.trim().to_lowercase().replace('-', "_").as_str() {
+            "replace" | "on" | "latest" => Ok(Mode::Replace),
+            "keep_old" | "keep" | "keep_older" => Ok(Mode::KeepOld),
+            "off" | "none" | "never" | "once" => Ok(Mode::Off),
+            _ => bail!("Unknown choice {s:?}: use replace, keep_old or off."),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Update {
     pub sources: Vec<Source>,
+    #[serde(default)]
+    pub mode: Mode,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -261,6 +306,20 @@ pub fn add(item: Item, first: bool, existing: bool) -> Result<()> {
     if paused { Ok(()) } else { start_worker() }
 }
 
+/// Changes what happens when a new version of a download comes out.
+pub fn set_update_mode(name: &str, mode: Mode) -> Result<()> {
+    edit_queue(|q| {
+        let Some(item) = q.items.iter_mut().find(|i| i.name.eq_ignore_ascii_case(name)) else {
+            bail!("{name} is not in the list.")
+        };
+        let Some(u) = &mut item.update else {
+            bail!("{name} was added before new versions could be followed. Remove it and add it again to choose.")
+        };
+        u.mode = mode;
+        Ok(())
+    })
+}
+
 /// The folder of one download.
 pub fn item_dir(config: &Config, item: &Item) -> PathBuf {
     if item.app { config.apps_dir.join(&item.name) } else { config.models_dir.join(&item.name) }
@@ -376,12 +435,14 @@ pub struct Row {
     pub seconds_left: Option<f64>,
     pub problem: Option<String>,
     pub app: bool,
-    pub keep_updated: bool,
+    /// What happens with new versions; none when this download cannot follow them.
+    pub updates: Option<Mode>,
 }
 
 impl Row {
     pub fn status(&self) -> &'static str {
-        if self.phase == Phase::Done && self.keep_updated { "Up to date" } else { self.phase.label() }
+        let follows = matches!(self.updates, Some(Mode::Replace | Mode::KeepOld));
+        if self.phase == Phase::Done && follows { "Up to date" } else { self.phase.label() }
     }
 }
 
@@ -442,7 +503,7 @@ pub fn snapshot() -> Result<Snapshot> {
                 total_bytes: i.size(),
                 problem,
                 app: i.app,
-                keep_updated: i.update.is_some(),
+                updates: i.update.as_ref().map(|u| u.mode),
                 seconds_left: match phase {
                     Phase::Downloading => speed.map(|s| rest as f64 / s),
                     Phase::Waiting => speed.map(|s| ahead as f64 / s),

@@ -1,7 +1,7 @@
 //! "Keep up to date": looks again at where a download came from, and when there is a new
 //! version, downloads it and then removes the files of the old one.
 use crate::sources::{self, Found, Kind};
-use crate::store::{self, RemoteFile, Source};
+use crate::store::{self, Mode, RemoteFile, Source};
 use anyhow::{Result, bail};
 use std::collections::HashSet;
 
@@ -81,7 +81,8 @@ pub async fn check(now: bool) -> Result<Vec<String>> {
     let due = |i: &store::Item| now || store::now().saturating_sub(i.last_checked) >= config.update_hours.max(1) * 3600;
     let mut news = Vec::new();
     let mut found = Vec::new();
-    for item in q.items.iter().filter(|i| i.complete && i.update.is_some() && due(i)) {
+    let follows = |i: &store::Item| i.update.as_ref().is_some_and(|u| u.mode != Mode::Off);
+    for item in q.items.iter().filter(|i| i.complete && follows(i) && due(i)) {
         let rule = item.update.as_ref().unwrap();
         match resolve(&rule.sources).await {
             Ok((_, files)) if changed(&item.files, &files) => {
@@ -113,10 +114,26 @@ pub async fn check(now: bool) -> Result<Vec<String>> {
                 matches!((old, new), (Some(a), Some(b)) if key(a) == key(b))
             });
             let _ = store::save_checked_files(&dir, &checked);
-            let mut old: Vec<String> =
-                item.files.iter().filter(|f| !files.iter().any(|n| n.path == f.path)).map(|f| f.path.clone()).collect();
-            old.append(&mut item.old_files);
-            item.old_files = old;
+            if item.update.as_ref().is_some_and(|u| u.mode == Mode::KeepOld) {
+                // Files whose name stays the same would be overwritten: move them aside first.
+                // Files whose name changes simply stay where they are.
+                let older = format!("older/{}", date(store::now()));
+                for f in item.files.iter().filter(|f| files.iter().any(|n| n.path == f.path && key(n) != key(f))) {
+                    let (Ok(from), Ok(to)) = (store::safe_path(&f.path), store::safe_path(&format!("{older}/{}", f.path))) else {
+                        continue;
+                    };
+                    let (from, to) = (dir.join(from), dir.join(to));
+                    if from.exists() {
+                        let _ = to.parent().map(std::fs::create_dir_all);
+                        let _ = std::fs::rename(&from, &to);
+                    }
+                }
+            } else {
+                let mut old: Vec<String> =
+                    item.files.iter().filter(|f| !files.iter().any(|n| n.path == f.path)).map(|f| f.path.clone()).collect();
+                old.append(&mut item.old_files);
+                item.old_files = old;
+            }
             item.files = files.clone();
             item.complete = false;
             any = true;
@@ -129,9 +146,31 @@ pub async fn check(now: bool) -> Result<Vec<String>> {
     Ok(news)
 }
 
+/// "2026-12-20" for a time in seconds since 1970 (UTC).
+pub fn date(secs: u64) -> String {
+    // Howard Hinnant's days-to-civil.
+    let z = (secs / 86400) as i64 + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dates() {
+        assert_eq!(date(0), "1970-01-01");
+        assert_eq!(date(1_798_243_200), "2026-12-26");
+        assert_eq!(date(951_782_400), "2000-02-29");
+    }
 
     #[test]
     fn loose_names() {

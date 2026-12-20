@@ -1,6 +1,6 @@
 //! Programs that run AI models offline, ready to add with one click.
 //! Each one is fetched from where its makers publish it, per platform.
-use crate::store::{Item, Source, Update};
+use crate::store::{Item, Mode, Source, Update};
 use crate::updates;
 use anyhow::{Result, bail};
 
@@ -106,7 +106,7 @@ pub fn find(name: &str) -> Option<&'static App> {
 }
 
 /// Where the app comes from on the chosen platforms; each platform gets its own folder.
-pub fn update_rule(app: &App, platforms: &[&str]) -> Update {
+pub fn update_rule(app: &App, platforms: &[&str], mode: Mode) -> Update {
     let sources = app
         .sources
         .iter()
@@ -117,12 +117,12 @@ pub fn update_rule(app: &App, platforms: &[&str]) -> Update {
             folder: platform.to_string(),
         })
         .collect();
-    Update { sources }
+    Update { sources, mode }
 }
 
 /// Looks up the newest files of an app, ready to add to the list.
-pub async fn prepare(app: &App, platforms: &[&str], keep_updated: bool) -> Result<Item> {
-    let rule = update_rule(app, platforms);
+pub async fn prepare(app: &App, platforms: &[&str], mode: Mode) -> Result<Item> {
+    let rule = update_rule(app, platforms, mode);
     if rule.sources.is_empty() {
         bail!("Choose at least one of Windows, Linux or macOS.");
     }
@@ -132,7 +132,7 @@ pub async fn prepare(app: &App, platforms: &[&str], keep_updated: bool) -> Resul
         page,
         files,
         app: true,
-        update: keep_updated.then_some(rule),
+        update: Some(rule),
         last_checked: crate::store::now(),
         ..Default::default()
     })
@@ -169,7 +169,7 @@ mod tests {
         assert_eq!(got("windows").len(), 3);
         assert_eq!(got("linux"), ["llama-b13555-bin-ubuntu-vulkan-x64.tar.gz", "llama-b13555-bin-ubuntu-x64.tar.gz"]);
         assert_eq!(got("mac"), ["llama-b13555-bin-macos-arm64.tar.gz"]);
-        let rule = update_rule(find("ollama").unwrap(), &["windows", "mac"]);
+        let rule = update_rule(find("ollama").unwrap(), &["windows", "mac"], Mode::KeepOld);
         assert_eq!(rule.sources.len(), 2);
         assert!(APPS.iter().all(|a| a.sources.len() == 3 && crate::store::check_name(a.name).is_ok()));
     }

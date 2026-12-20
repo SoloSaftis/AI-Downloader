@@ -510,7 +510,12 @@ impl App {
                     });
                     cell(ui, 5, &mut |ui| {
                         let l = ui.label(RichText::new(r.status()).color(color));
-                        let l = if r.keep_updated { l.on_hover_text("New versions are downloaded by themselves.") } else { l };
+                        let l = match r.updates {
+                            Some(m @ (store::Mode::Replace | store::Mode::KeepOld)) => {
+                                l.on_hover_text(format!("New versions: {}.", m.label().to_lowercase()))
+                            }
+                            _ => l,
+                        };
                         if let Some(p) = &r.problem {
                             l.on_hover_text(p);
                         }
@@ -576,6 +581,11 @@ impl App {
         if let Some(d) = &mut self.add
             && d.show(ctx)
         {
+            if d.open_apps
+                && let Some(Ok(s)) = self.shared.lock().unwrap().snap.as_ref()
+            {
+                self.apps = Some(AppsDialog::new(s));
+            }
             self.add = None;
         }
         if let Some(d) = &mut self.settings
@@ -629,8 +639,10 @@ struct AddDialog {
     name: String,
     first: bool,
     lmstudio: bool,
-    keep_updated: bool,
+    updates: store::Mode,
     focus: bool,
+    /// Set when the person picked an app from the suggestions.
+    open_apps: bool,
 }
 
 impl AddDialog {
@@ -644,8 +656,9 @@ impl AddDialog {
             name: String::new(),
             first: false,
             lmstudio: true,
-            keep_updated: false,
+            updates: store::Mode::Off,
             focus: true,
+            open_apps: false,
         }
     }
 
@@ -703,6 +716,17 @@ impl AddDialog {
                 }
             });
             ui.add(egui::Label::new(RichText::new(&self.message).color(DIM)).wrap());
+            if self.found.is_none() && self.looking.is_none() {
+                ui.add_space(6.0);
+                ui.label(RichText::new("Or get a program to run the models:").color(DIM));
+                ui.horizontal_wrapped(|ui| {
+                    for app in apps::APPS {
+                        if ui.button(app.name).on_hover_text(app.about).clicked() {
+                            self.open_apps = true;
+                        }
+                    }
+                });
+            }
             if let Some(f) = &self.found {
                 egui::Frame::new().stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x3A, 0x3A, 0x3A))).inner_margin(8).show(
                     ui,
@@ -726,8 +750,10 @@ impl AddDialog {
                     if f.lmstudio.is_some() {
                         ui.checkbox(&mut self.lmstudio, "Show in LM Studio");
                     }
-                    ui.checkbox(&mut self.keep_updated, "Keep up to date")
-                        .on_hover_text("Looks for a new version twice a day and downloads it; the old files are removed after.");
+                });
+                ui.horizontal(|ui| {
+                    ui.label("When a new version comes out");
+                    mode_choice(ui, "add-updates", &mut self.updates);
                 });
             }
             ui.add_space(8.0);
@@ -748,9 +774,10 @@ impl AddDialog {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.add_enabled(!chosen.is_empty(), accent_button("Add")).clicked() {
                         let f = self.found.as_ref().unwrap();
-                        let update = self
-                            .keep_updated
-                            .then(|| store::Update { sources: vec![ai_downloader::updates::source_for(&self.link, f, &chosen)] });
+                        let update = (self.updates != store::Mode::Off).then(|| store::Update {
+                            sources: vec![ai_downloader::updates::source_for(&self.link, f, &chosen)],
+                            mode: self.updates,
+                        });
                         let item = Item {
                             name: self.name.trim().to_string(),
                             page: f.page.clone(),
@@ -775,7 +802,7 @@ impl AddDialog {
                 });
             });
         });
-        close || (m.should_close() && self.looking.is_none())
+        close || self.open_apps || (m.should_close() && self.looking.is_none())
     }
 }
 
@@ -848,7 +875,7 @@ impl SettingsDialog {
                 ui.add_sized([ui.available_width(), 28.0], egui::TextEdit::singleline(&mut self.apps_folder));
             });
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Downloads marked Keep up to date look for new versions every 12 hours.").color(DIM).small());
+                ui.label(RichText::new("Apps, and downloads set to follow new versions, look for them every 12 hours.").color(DIM).small());
                 if ui.add_enabled(self.checking.is_none(), egui::Button::new("Look now")).clicked() {
                     let (tx, rx) = channel();
                     std::thread::spawn(move || {
@@ -902,8 +929,9 @@ impl SettingsDialog {
 /// Programs that run the models, with the systems to download them for.
 struct AppsDialog {
     platforms: Vec<[bool; 3]>,
-    keep_updated: bool,
-    have: Vec<String>,
+    updates: store::Mode,
+    /// Apps already in the list, with what happens to their new versions.
+    have: Vec<(String, Option<store::Mode>)>,
     busy: Option<(usize, Receiver<Result<Item, String>>)>,
     message: String,
 }
@@ -915,8 +943,8 @@ impl AppsDialog {
         mine[here] = true;
         Self {
             platforms: vec![mine; apps::APPS.len()],
-            keep_updated: true,
-            have: s.rows.iter().filter(|r| r.app).map(|r| r.name.clone()).collect(),
+            updates: store::Mode::Replace,
+            have: s.rows.iter().filter(|r| r.app).map(|r| (r.name.clone(), r.updates)).collect(),
             busy: None,
             message: format!("They go to {}.", s.apps_dir.display()),
         }
@@ -929,7 +957,7 @@ impl AppsDialog {
             let app = &apps::APPS[*n];
             self.message = match r.map_err(anyhow::Error::msg).and_then(|item| store::add(item, true, true)) {
                 Ok(()) => {
-                    self.have.push(app.name.to_string());
+                    self.have.push((app.name.to_string(), Some(self.updates)));
                     format!("{} was added and is downloading.", app.name)
                 }
                 Err(e) => format!("{}: {e:#}", app.name),
@@ -938,7 +966,7 @@ impl AppsDialog {
         }
         let mut close = false;
         let m = egui::Modal::new(egui::Id::new("apps")).frame(dialog_frame(ctx)).show(ctx, |ui| {
-            ui.set_width(700.0);
+            ui.set_width(860.0);
             ui.label(RichText::new("Apps for running AI models offline").size(18.0).strong());
             ui.label(RichText::new("Each comes straight from its makers. Tick the systems you want it for.").color(DIM));
             ui.add_space(6.0);
@@ -950,12 +978,25 @@ impl AppsDialog {
                         ui.label(RichText::new(app.name).strong());
                         ui.add(egui::Label::new(RichText::new(app.about).color(DIM).small()).wrap());
                     });
-                    for (k, (_, label)) in apps::PLATFORMS.iter().enumerate() {
-                        ui.checkbox(&mut self.platforms[n][k], *label);
+                    let listed = self.have.iter().any(|h| h.0 == app.name);
+                    if listed {
+                        ui.label(RichText::new("In your list").color(GREEN));
+                    } else {
+                        for (k, (_, label)) in apps::PLATFORMS.iter().enumerate() {
+                            ui.checkbox(&mut self.platforms[n][k], *label);
+                        }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if self.have.iter().any(|h| h == app.name) {
-                            ui.label(RichText::new("In the list").color(GREEN));
+                        if let Some(h) = self.have.iter_mut().find(|h| h.0 == app.name) {
+                            if let Some(mode) = &mut h.1 {
+                                let before = *mode;
+                                mode_choice(ui, app.name, mode);
+                                if *mode != before
+                                    && let Err(e) = store::set_update_mode(app.name, *mode)
+                                {
+                                    self.message = format!("{e:#}");
+                                }
+                            }
                         } else if matches!(&self.busy, Some((b, _)) if *b == n) {
                             ui.spinner();
                         } else {
@@ -963,7 +1004,7 @@ impl AppsDialog {
                             if ui.add_enabled(any && self.busy.is_none(), egui::Button::new("Add")).clicked() {
                                 let chosen: Vec<&'static str> =
                                     apps::PLATFORMS.iter().zip(self.platforms[n]).filter(|(_, t)| *t).map(|(p, _)| p.0).collect();
-                                let keep = self.keep_updated;
+                                let keep = self.updates;
                                 let (tx, rx) = channel();
                                 std::thread::spawn(move || {
                                     let r = ai_downloader::runtime().block_on(apps::prepare(&apps::APPS[n], &chosen, keep));
@@ -977,9 +1018,16 @@ impl AppsDialog {
                 });
             }
             ui.separator();
-            ui.checkbox(
-                &mut self.keep_updated,
-                "Keep up to date: download new versions by themselves, and remove the old ones after",
+            ui.horizontal(|ui| {
+                ui.label("When a new version comes out");
+                mode_choice(ui, "apps-updates", &mut self.updates);
+            });
+            ui.label(
+                RichText::new(
+                    "New versions are looked for every 12 hours. Kept old versions go to an \"older\" folder, by date.",
+                )
+                .color(DIM)
+                .small(),
             );
             ui.label(RichText::new(&self.message).color(DIM));
             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
@@ -990,6 +1038,15 @@ impl AppsDialog {
         });
         close || (m.should_close() && self.busy.is_none())
     }
+}
+
+/// A drop-down for what happens with new versions.
+fn mode_choice(ui: &mut egui::Ui, id: &str, mode: &mut store::Mode) {
+    egui::ComboBox::from_id_salt(id).selected_text(mode.label()).width(330.0).show_ui(ui, |ui| {
+        for m in store::Mode::ALL {
+            ui.selectable_value(mode, m, m.label());
+        }
+    });
 }
 
 /// The command line program next to this one, which runs the MCP server.
