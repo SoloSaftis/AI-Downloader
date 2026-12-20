@@ -67,6 +67,7 @@ struct App {
     add: Option<AddDialog>,
     settings: Option<SettingsDialog>,
     apps: Option<AppsDialog>,
+    browse: Option<BrowseDialog>,
     confirm_remove: Option<String>,
     confirm_pause: bool,
     error: Option<String>,
@@ -118,6 +119,7 @@ impl App {
             add: None,
             settings: None,
             apps: None,
+            browse: None,
             confirm_remove: None,
             confirm_pause: false,
             error: None,
@@ -425,7 +427,7 @@ impl App {
         };
         let width = |t: &str, size: f32| ui.painter().layout_no_wrap(t.into(), egui::FontId::proportional(size), TEXT).size().x;
         // Room for the buttons; when the text needs more, the buttons move to a row of their own.
-        let narrow = width(&headline, 22.0).max(width(&sub, 15.0)) + 600.0 > ui.available_width();
+        let narrow = width(&headline, 22.0).max(width(&sub, 15.0)) + 780.0 > ui.available_width();
         let text = |ui: &mut egui::Ui| {
             ui.vertical(|ui| {
                 ui.label(RichText::new(headline.as_str()).size(22.0).strong());
@@ -449,8 +451,10 @@ impl App {
             ui.add_space(40.0);
             ui.vertical_centered(|ui| {
                 ui.label(
-                    RichText::new("Press Add download and paste a link to a model, or Apps for a program to run them.")
-                        .color(DIM),
+                    RichText::new(
+                        "Press Browse models to find a model, Add download to paste a link, or Apps for a program to run them.",
+                    )
+                    .color(DIM),
                 );
                 ui.label(RichText::new(format!("Works with {}.", sources::SITES)).color(DIM).small());
             });
@@ -546,6 +550,7 @@ impl App {
                 self.add = Some(d);
             }
             "apps" => self.apps = Some(AppsDialog::new(s)),
+            "browse" => self.browse = Some(BrowseDialog::new(arg)),
             "settings" => self.settings = Some(SettingsDialog::new()),
             "pause" => self.confirm_pause = true,
             "remove" => self.confirm_remove = Some(arg.to_string()),
@@ -557,6 +562,9 @@ impl App {
     fn header_buttons(&mut self, ui: &mut egui::Ui, s: &Snapshot, open: usize) {
         if ui.add(accent_button("Add download")).clicked() {
             self.add = Some(AddDialog::new());
+        }
+        if ui.button("Browse models").on_hover_text("Search the models on Hugging Face").clicked() {
+            self.browse = Some(BrowseDialog::new(""));
         }
         if ui.button("Apps").on_hover_text("Programs that run the models: Ollama, LM Studio, llama.cpp, ...").clicked() {
             self.apps = Some(AppsDialog::new(s));
@@ -646,6 +654,17 @@ impl App {
             && d.show(ctx)
         {
             self.apps = None;
+        }
+        if let Some(d) = &mut self.browse
+            && d.show(ctx)
+        {
+            if let Some(link) = d.chosen.take() {
+                let mut add = AddDialog::new();
+                add.link = link;
+                add.look();
+                self.add = Some(add);
+            }
+            self.browse = None;
         }
     }
 }
@@ -1097,6 +1116,151 @@ impl AppsDialog {
             });
         });
         close || (m.should_close() && self.busy.is_none())
+    }
+}
+
+/// Searches the models on Hugging Face; "Choose files" goes on to Add download.
+struct BrowseDialog {
+    query: String,
+    sort: sources::Sort,
+    gguf: bool,
+    looking: Option<Receiver<Result<Vec<sources::ModelInfo>, String>>>,
+    found: Vec<sources::ModelInfo>,
+    message: String,
+    focus: bool,
+    /// The link of the model to download, once one was chosen.
+    chosen: Option<String>,
+}
+
+impl BrowseDialog {
+    fn new(query: &str) -> Self {
+        let mut d = Self {
+            query: query.to_string(),
+            sort: sources::Sort::Trending,
+            gguf: true,
+            looking: None,
+            found: vec![],
+            message: String::new(),
+            focus: true,
+            chosen: None,
+        };
+        d.search();
+        d
+    }
+
+    fn search(&mut self) {
+        let (tx, rx) = channel();
+        let (query, sort, gguf) = (self.query.clone(), self.sort, self.gguf);
+        std::thread::spawn(move || {
+            let r = ai_downloader::runtime().block_on(sources::search_models(&query, sort, gguf, 60));
+            let _ = tx.send(r.map_err(|e| format!("{e:#}")));
+        });
+        self.looking = Some(rx);
+        self.message = "Searching...".into();
+    }
+
+    /// True when the dialog should close.
+    fn show(&mut self, ctx: &egui::Context) -> bool {
+        if let Some(rx) = &self.looking
+            && let Ok(r) = rx.try_recv()
+        {
+            self.looking = None;
+            match r {
+                Ok(found) => {
+                    self.message = if found.is_empty() {
+                        "No models found. Try other words, or untick GGUF only.".into()
+                    } else {
+                        format!("{} models. Choose files shows what is inside and how big it is.", found.len())
+                    };
+                    self.found = found;
+                }
+                Err(e) => self.message = e,
+            }
+        }
+        let mut close = false;
+        let screen = ctx.content_rect();
+        let m = egui::Modal::new(egui::Id::new("browse")).frame(dialog_frame(ctx)).show(ctx, |ui| {
+            let full = (screen.width() - 80.0).min(900.0);
+            ui.set_width(full);
+            ui.label(RichText::new("Browse models").size(18.0).strong());
+            ui.label(RichText::new("Models on Hugging Face, the biggest place for open AI models.").color(DIM));
+            ui.add_space(4.0);
+            let mut again = false;
+            ui.horizontal(|ui| {
+                let button = ui.add_enabled(self.looking.is_none(), egui::Button::new("Search")).clicked();
+                let edit = ui.add_sized(
+                    [ui.available_width(), 30.0],
+                    egui::TextEdit::singleline(&mut self.query)
+                        .hint_text("Words such as qwen 8b, or leave empty for what is popular"),
+                );
+                if self.focus {
+                    edit.request_focus();
+                    self.focus = false;
+                }
+                again |= button || (edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+            });
+            ui.horizontal(|ui| {
+                ui.label("Order");
+                let before = (self.sort, self.gguf);
+                egui::ComboBox::from_id_salt("browse-sort").selected_text(self.sort.label()).show_ui(ui, |ui| {
+                    for s in sources::Sort::ALL {
+                        ui.selectable_value(&mut self.sort, s, s.label());
+                    }
+                });
+                ui.checkbox(&mut self.gguf, "GGUF only")
+                    .on_hover_text("Models with .gguf files, which run in LM Studio, Ollama, llama.cpp, Jan and KoboldCpp.");
+                again |= before != (self.sort, self.gguf);
+            });
+            if again && self.looking.is_none() {
+                self.search();
+            }
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical().max_height((screen.height() - 330.0).max(120.0)).auto_shrink([false, true]).show(
+                ui,
+                |ui| {
+                    for m in &self.found {
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width((full - 280.0).max(200.0));
+                                ui.add(egui::Label::new(RichText::new(&m.id).strong()).truncate()).on_hover_text(&m.id);
+                                let mut facts = format!(
+                                    "{} downloads  ·  {} likes  ·  made {}",
+                                    sources::human_count(m.downloads),
+                                    sources::human_count(m.likes),
+                                    m.made
+                                );
+                                if let Some(t) = &m.task {
+                                    facts += &format!("  ·  {}", t.replace('-', " "));
+                                }
+                                ui.add(egui::Label::new(RichText::new(facts).color(DIM).small()).truncate());
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.add(accent_button("Choose files")).clicked() {
+                                    self.chosen = Some(m.link());
+                                }
+                                if ui.button("Page").on_hover_text("Open the model's page in your browser").clicked() {
+                                    let _ = open::that_detached(m.link());
+                                }
+                            });
+                        });
+                    }
+                },
+            );
+            ui.separator();
+            ui.horizontal(|ui| {
+                if self.looking.is_some() {
+                    ui.spinner();
+                }
+                ui.label(RichText::new(&self.message).color(DIM));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        });
+        close || self.chosen.is_some() || m.should_close()
     }
 }
 

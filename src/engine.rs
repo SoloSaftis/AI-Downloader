@@ -1,10 +1,12 @@
 //! The background worker: downloads the queue top to bottom, a few files at a time.
+//! Every free slot takes the next file in the list, so when one download is down to its
+//! last file, the next one already starts and the line stays full.
 //! Files are first written as `name.part`, carry on where they stopped after a restart,
 //! are checked against the site's SHA-256 when there is one, and only then get their real name.
 use crate::sources::{client, request};
 use crate::store::{self, Item, RemoteFile, Status};
 use anyhow::{Context, Result, bail};
-use futures_util::{StreamExt, stream};
+use futures_util::StreamExt;
 use reqwest::{Client, StatusCode, header};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -13,10 +15,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncWriteExt, BufWriter};
+use tokio::task::{AbortHandle, Id, JoinSet};
 
+/// Progress of one file. `received` is shared by all files, for the total speed.
 #[derive(Default)]
 pub struct Progress {
-    pub received: AtomicU64,
+    pub received: Arc<AtomicU64>,
     pub checking: AtomicBool,
 }
 
@@ -46,87 +50,191 @@ pub fn run_worker() -> Result<()> {
     result
 }
 
-async fn work() -> Result<()> {
-    let progress = Arc::new(Progress::default());
-    let active: Arc<Mutex<Option<String>>> = Arc::default();
-    let problems: Arc<Mutex<HashMap<String, (Instant, String)>>> = Arc::default();
-    tokio::spawn(report(progress.clone(), active.clone(), problems.clone()));
+/// A file being downloaded.
+struct Job {
+    item: String,
+    path: String,
+    progress: Arc<Progress>,
+    stop: AbortHandle,
+}
+
+type Jobs = Arc<Mutex<HashMap<Id, Job>>>;
+type Problems = Arc<Mutex<HashMap<String, (Instant, String)>>>;
+
+pub async fn work() -> Result<()> {
+    let received = Arc::new(AtomicU64::new(0));
+    let jobs: Jobs = Arc::default();
+    let problems: Problems = Arc::default();
+    tokio::spawn(report(received.clone(), jobs.clone(), problems.clone()));
     let client = client();
+    let mut set: JoinSet<Result<()>> = JoinSet::new();
+    // Downloads whose folder and free space were checked, so their files may start.
+    let mut ready: HashSet<String> = HashSet::new();
     loop {
         let q = store::queue()?;
+        let config = store::config()?;
         if q.paused {
+            set.abort_all();
             return Ok(());
         }
-        let open: Vec<&Item> = q.items.iter().filter(|i| !i.complete).collect();
-        if open.is_empty() {
-            return Ok(());
+        // Stop the files of downloads that were taken off the list.
+        let open: HashSet<&str> = q.items.iter().filter(|i| !i.complete).map(|i| i.name.as_str()).collect();
+        for job in jobs.lock().unwrap().values() {
+            if !open.contains(job.item.as_str()) {
+                job.stop.abort();
+            }
         }
-        let next = {
-            let p = problems.lock().unwrap();
-            open.iter().find(|i| p.get(&i.name).is_none_or(|(until, _)| *until <= Instant::now())).map(|i| (*i).clone())
-        };
-        let Some(item) = next else {
+        ready.retain(|n| open.contains(n.as_str()));
+
+        // Fill the free slots, top of the list first.
+        let slots = config.parallel.clamp(1, 16);
+        for item in q.items.iter().filter(|i| !i.complete) {
+            if problems.lock().unwrap().get(&item.name).is_some_and(|(until, _)| *until > Instant::now()) {
+                continue;
+            }
+            let dir = store::item_dir(&config, item);
+            if !ready.contains(&item.name) {
+                // Only start on a download when there is a free slot for it.
+                if set.len() >= slots {
+                    continue;
+                }
+                match prepare(&dir, item).await {
+                    Ok(()) => {
+                        ready.insert(item.name.clone());
+                    }
+                    Err(e) => {
+                        fail(&problems, &item.name, e);
+                        continue;
+                    }
+                }
+            }
+            let checked = store::checked_files(&dir);
+            let running: HashSet<String> =
+                jobs.lock().unwrap().values().filter(|j| j.item == item.name).map(|j| j.path.clone()).collect();
+            let mut todo = item.files.iter().filter(|f| !checked.contains(&f.path) && !running.contains(&f.path)).peekable();
+            if todo.peek().is_none() && running.is_empty() {
+                finish(&dir, item)?;
+                ready.remove(&item.name);
+                problems.lock().unwrap().remove(&item.name);
+                continue;
+            }
+            for f in todo {
+                if set.len() >= slots {
+                    break;
+                }
+                let dest = dir.join(store::safe_path(&f.path)?);
+                let progress = Arc::new(Progress { received: received.clone(), checking: AtomicBool::new(false) });
+                let (client, file, p) = (client.clone(), f.clone(), progress.clone());
+                let handle = set.spawn(async move { fetch(&client, &file, &dest, &p).await.with_context(|| file.path.clone()) });
+                jobs.lock()
+                    .unwrap()
+                    .insert(handle.id(), Job { item: item.name.clone(), path: f.path.clone(), progress, stop: handle });
+            }
+        }
+
+        if set.is_empty() {
+            if open.is_empty() {
+                return Ok(());
+            }
+            // Everything left is waiting to be tried again.
             tokio::time::sleep(Duration::from_secs(2)).await;
             continue;
+        }
+        // Wait for a file to finish, or look at the list again in a second.
+        let done = tokio::select! {
+            r = set.join_next_with_id() => r,
+            _ = tokio::time::sleep(Duration::from_secs(1)) => None,
         };
-        *active.lock().unwrap() = Some(item.name.clone());
-        let outcome = tokio::select! {
-            r = download_item(&client, &item, &progress) => Some(r),
-            _ = until_stopped(&item.name) => None,
+        let Some(done) = done else { continue };
+        let (id, result) = match done {
+            Ok((id, r)) => (id, Some(r)),
+            Err(e) => (e.id(), None),
         };
-        *active.lock().unwrap() = None;
-        progress.checking.store(false, Ordering::Relaxed);
-        match outcome {
+        let Some(job) = jobs.lock().unwrap().remove(&id) else { continue };
+        match result {
+            // Stopped because it was taken off the list.
             None => {}
             Some(Ok(())) => {
-                problems.lock().unwrap().remove(&item.name);
-                store::edit_queue(|q| {
-                    if let Some(i) = q.items.iter_mut().find(|i| i.name == item.name) {
-                        i.complete = true;
-                        i.old_files.clear();
-                    }
-                    Ok(())
-                })?;
+                if let Some(item) = q.items.iter().find(|i| i.name == job.item) {
+                    let dir = store::item_dir(&config, item);
+                    let mut c = store::checked_files(&dir);
+                    c.insert(job.path);
+                    store::save_checked_files(&dir, &c)?;
+                }
             }
             Some(Err(e)) => {
-                let wait = if format!("{e:#}").contains("space") { 600 } else { 60 };
-                problems
-                    .lock()
-                    .unwrap()
-                    .insert(item.name.clone(), (Instant::now() + Duration::from_secs(wait), format!("{e:#}")));
+                ready.remove(&job.item);
+                fail(&problems, &job.item, e);
             }
         }
     }
 }
 
-/// Returns when the user paused, or took this one off the list.
-async fn until_stopped(name: &str) {
-    loop {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        if let Ok(q) = store::queue()
-            && (q.paused || !q.items.iter().any(|i| i.name == name && !i.complete))
-        {
-            return;
-        }
+fn fail(problems: &Problems, name: &str, e: anyhow::Error) {
+    let text = format!("{e:#}");
+    let wait = if text.contains("space") { 600 } else { 60 };
+    problems.lock().unwrap().insert(name.to_string(), (Instant::now() + Duration::from_secs(wait), text));
+}
+
+/// Makes the folder and checks there is room, before the first file of a download starts.
+async fn prepare(dir: &Path, item: &Item) -> Result<()> {
+    tokio::fs::create_dir_all(dir).await.with_context(|| format!("cannot create {}", dir.display()))?;
+    let need = item.size().saturating_sub(store::bytes_on_disk(dir, item));
+    let free = store::free_space(dir);
+    if need > free {
+        bail!("Not enough disk space: {} more is needed", crate::human_size(need - free));
     }
+    Ok(())
+}
+
+/// Every file of a download is there and checked: tidy up and mark it done.
+fn finish(dir: &Path, item: &Item) -> Result<()> {
+    // The new version is complete: the files of the old one can go.
+    let mut c = store::checked_files(dir);
+    for old in item.old_files.iter().filter(|o| !item.files.iter().any(|f| &f.path == *o)) {
+        if let Ok(p) = store::safe_path(old) {
+            let _ = std::fs::remove_file(dir.join(p));
+        }
+        c.remove(old);
+    }
+    store::save_checked_files(dir, &c)?;
+    if let Some(name) = &item.lmstudio {
+        link_into_lm_studio(dir, name);
+    }
+    store::edit_queue(|q| {
+        if let Some(i) = q.items.iter_mut().find(|i| i.name == item.name) {
+            i.complete = true;
+            i.old_files.clear();
+        }
+        Ok(())
+    })
 }
 
 /// Writes status.json once a second, with the speed over the last half minute.
-async fn report(
-    progress: Arc<Progress>,
-    active: Arc<Mutex<Option<String>>>,
-    problems: Arc<Mutex<HashMap<String, (Instant, String)>>>,
-) {
+async fn report(received: Arc<AtomicU64>, jobs: Jobs, problems: Problems) {
     let mut samples: VecDeque<(Instant, u64)> = VecDeque::new();
-    let mut last_active = None;
     loop {
         let now = Instant::now();
-        let a = active.lock().unwrap().clone();
-        if a != last_active {
+        let (active, checking) = {
+            let jobs = jobs.lock().unwrap();
+            let mut active: Vec<String> = Vec::new();
+            for j in jobs.values() {
+                if !active.contains(&j.item) {
+                    active.push(j.item.clone());
+                }
+            }
+            // A download is being checked when all its running files are.
+            let checking = active
+                .iter()
+                .filter(|a| jobs.values().filter(|j| &j.item == *a).all(|j| j.progress.checking.load(Ordering::Relaxed)))
+                .cloned()
+                .collect();
+            (active, checking)
+        };
+        if active.is_empty() {
             samples.clear();
-            last_active = a.clone();
         }
-        samples.push_back((now, progress.received.load(Ordering::Relaxed)));
+        samples.push_back((now, received.load(Ordering::Relaxed)));
         while samples.len() > 2 && now - samples[0].0 > Duration::from_secs(30) {
             samples.pop_front();
         }
@@ -134,52 +242,14 @@ async fn report(
         let speed =
             (span >= Duration::from_secs(8)).then(|| (samples.back().unwrap().1 - samples[0].1) as f64 / span.as_secs_f64());
         let status = Status {
-            active: a,
-            checking: progress.checking.load(Ordering::Relaxed),
+            active,
+            checking,
             speed,
             problems: problems.lock().unwrap().iter().map(|(k, v)| (k.clone(), v.1.clone())).collect(),
         };
         let _ = store::save_status(&status);
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
-}
-
-pub async fn download_item(client: &Client, item: &Item, progress: &Progress) -> Result<()> {
-    let config = store::config()?;
-    let dir = store::item_dir(&config, item);
-    tokio::fs::create_dir_all(&dir).await.with_context(|| format!("cannot create {}", dir.display()))?;
-    let need = item.size().saturating_sub(store::bytes_on_disk(&dir, item));
-    let free = store::free_space(&dir);
-    if need > free {
-        bail!("Not enough disk space: {} more is needed", crate::human_size(need - free));
-    }
-
-    let checked = Arc::new(Mutex::new(store::checked_files(&dir)));
-    let jobs = item.files.iter().filter(|f| !checked.lock().unwrap().contains(&f.path)).map(|f| {
-        let (dir, checked) = (dir.clone(), checked.clone());
-        async move {
-            let dest = dir.join(store::safe_path(&f.path)?);
-            fetch(client, f, &dest, progress).await.with_context(|| f.path.clone())?;
-            let mut c = checked.lock().unwrap();
-            c.insert(f.path.clone());
-            store::save_checked_files(&dir, &c)
-        }
-    });
-    let results: Vec<Result<()>> = stream::iter(jobs).buffer_unordered(config.parallel.clamp(1, 16)).collect().await;
-    results.into_iter().collect::<Result<()>>()?;
-    // The new version is complete: the files of the old one can go.
-    let mut c = checked.lock().unwrap().clone();
-    for old in item.old_files.iter().filter(|o| !item.files.iter().any(|f| &f.path == *o)) {
-        if let Ok(p) = store::safe_path(old) {
-            let _ = std::fs::remove_file(dir.join(p));
-        }
-        c.remove(old);
-    }
-    store::save_checked_files(&dir, &c)?;
-    if let Some(name) = &item.lmstudio {
-        link_into_lm_studio(&dir, name);
-    }
-    Ok(())
 }
 
 /// Gets one file to `dest`, carrying on from an earlier `.part` when the server allows it.

@@ -164,8 +164,10 @@ impl Default for Config {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Status {
-    pub active: Option<String>,
-    pub checking: bool,
+    /// Downloads with files on the way, in list order.
+    pub active: Vec<String>,
+    /// Those of them whose files are all being checked.
+    pub checking: Vec<String>,
     /// Bytes per second; none until there is enough to go on.
     pub speed: Option<f64>,
     /// Name and reason for downloads that will be tried again.
@@ -300,14 +302,13 @@ pub fn add(item: Item, first: bool, existing: bool) -> Result<()> {
     if !existing && fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_some()) {
         bail!("There is already a folder called {}. Choose another name.", item.name);
     }
-    let active = if worker_running() { status().active } else { None };
+    let active = if worker_running() { status().active } else { vec![] };
     let paused = edit_queue(|q| {
         if q.items.iter().any(|i| i.name.eq_ignore_ascii_case(&item.name)) {
             bail!("{} is already in the list.", item.name);
         }
         let end = q.items.len();
-        let at =
-            if first { q.items.iter().position(|i| !i.complete && Some(&i.name) != active.as_ref()).unwrap_or(end) } else { end };
+        let at = if first { q.items.iter().position(|i| !i.complete && !active.contains(&i.name)).unwrap_or(end) } else { end };
         q.items.insert(at, item);
         Ok(q.paused)
     })?;
@@ -470,11 +471,11 @@ pub fn snapshot() -> Result<Snapshot> {
     let (config, q, running) = (config()?, queue()?, worker_running());
     let st = if running { status() } else { Status::default() };
     let speed = st.speed.filter(|s| *s > 1e4);
-    let mut ahead = 0;
-    // The active download comes first, whatever its place in the list.
-    if let Some(a) = q.items.iter().find(|i| Some(&i.name) == st.active.as_ref()) {
-        ahead = a.size().saturating_sub(bytes_on_disk(&item_dir(&config, a), a));
-    }
+    // Downloads on the way share the speed and come first, whatever their place in the list;
+    // the waiting ones follow in list order.
+    let rest_of = |i: &Item| i.size().saturating_sub(bytes_on_disk(&item_dir(&config, i), i));
+    let mut ahead: u64 = q.items.iter().filter(|i| !i.complete && st.active.contains(&i.name)).map(rest_of).sum();
+    let mut before_me = 0;
     let mut left = 0;
     let rows = q
         .items
@@ -482,13 +483,13 @@ pub fn snapshot() -> Result<Snapshot> {
         .map(|i| {
             let done = bytes_on_disk(&item_dir(&config, i), i);
             let problem = st.problems.iter().find(|p| p.0 == i.name).map(|p| p.1.clone());
-            let active = st.active.as_ref() == Some(&i.name);
+            let active = st.active.contains(&i.name);
             let phase = if i.complete {
                 Phase::Done
             } else if q.paused {
                 Phase::Paused
             } else if active {
-                if st.checking { Phase::Checking } else { Phase::Downloading }
+                if st.checking.contains(&i.name) { Phase::Checking } else { Phase::Downloading }
             } else if !running {
                 Phase::Stopped
             } else if problem.is_some() {
@@ -499,7 +500,9 @@ pub fn snapshot() -> Result<Snapshot> {
             let rest = i.size().saturating_sub(done);
             if !i.complete {
                 left += rest;
-                if !active {
+                if active {
+                    before_me += rest;
+                } else {
                     ahead += rest;
                 }
             }
@@ -513,7 +516,7 @@ pub fn snapshot() -> Result<Snapshot> {
                 app: i.app,
                 updates: i.update.as_ref().map(|u| u.mode),
                 seconds_left: match phase {
-                    Phase::Downloading => speed.map(|s| rest as f64 / s),
+                    Phase::Downloading | Phase::Checking => speed.map(|s| before_me as f64 / s),
                     Phase::Waiting => speed.map(|s| ahead as f64 / s),
                     _ => None,
                 },

@@ -13,6 +13,9 @@ Usage:
       --first              Before everything that is still waiting
       --existing           Use a folder that already has files (keeps those that check out)
       --updates <choice>   When a new version comes out: replace, keep-old or off (default off)
+  ai-downloader-cli search [words] [options]     Search the models on Hugging Face
+      --sort <order>       trending (default), downloads, likes or newest
+      --all                Not only models with .gguf files
   ai-downloader-cli apps                         Show the apps that run models offline
   ai-downloader-cli add-app <name> [options]     Download an app and keep it up to date
       --platforms <a,b>    windows, linux and/or mac (default: this computer)
@@ -58,6 +61,18 @@ fn run() -> Result<()> {
             let name = item.name.clone();
             store::add(item, args.iter().any(|a| a == "--first"), args.iter().any(|a| a == "--existing"))?;
             println!("Added {name}.");
+        }
+        Some("search") => {
+            let words: Vec<&str> = args[1..]
+                .iter()
+                .enumerate()
+                .filter(|(i, a)| !a.starts_with("--") && (*i == 0 || args[*i] != "--sort"))
+                .map(|(_, a)| a.as_str())
+                .collect();
+            let sort = sources::Sort::parse(&option("--sort").unwrap_or_default())?;
+            let gguf = !args.iter().any(|a| a == "--all");
+            let found = ai_downloader::runtime().block_on(sources::search_models(&words.join(" "), sort, gguf, 25))?;
+            print!("{}", mcp::models_text(&found));
         }
         Some("apps") => print!("{}", mcp::apps_text()),
         Some("add-app") => {

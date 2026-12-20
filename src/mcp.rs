@@ -80,6 +80,12 @@ fn tools() -> Value {
             "first": {"type": "boolean", "description": "Download it before everything that is still waiting."},
             "updates": updates_param.clone()
          }, "required": ["url"]}, "annotations": {"openWorldHint": true}},
+        {"name": "search_models", "title": "Search models", "description": "Searches the models on Hugging Face. Gives the links that inspect_link and add_download take.",
+         "inputSchema": {"type": "object", "properties": {
+            "query": {"type": "string", "description": "Words to look for, such as \"qwen 8b\". Leave out to see what is popular."},
+            "sort": {"type": "string", "enum": ["trending", "downloads", "likes", "newest"], "description": "Default trending."},
+            "gguf_only": {"type": "boolean", "description": "Only models with .gguf files, which run in LM Studio, Ollama and llama.cpp. Default true."}
+         }}, "annotations": {"readOnlyHint": true, "openWorldHint": true}},
         {"name": "list_apps", "title": "List apps", "description": "Lists programs that run AI models offline (Ollama, LM Studio, llama.cpp, ...) that can be downloaded and kept up to date.",
          "inputSchema": {"type": "object", "properties": {}}, "annotations": {"readOnlyHint": true}},
         {"name": "add_app", "title": "Add an app", "description": "Downloads the newest version of an app from list_apps, and by default keeps it up to date.",
@@ -123,6 +129,16 @@ fn call(rt: &tokio::runtime::Runtime, tool: &str, a: Value) -> Result<String> {
             let dir = store::item_dir(&store::config()?, &item);
             store::add(item, a["first"].as_bool().unwrap_or(false), false)?;
             Ok(format!("Added {name} ({}). It is downloading in the background to {}.", human_size(size), dir.display()))
+        }
+        "search_models" => {
+            let sort = sources::Sort::parse(&text("sort").unwrap_or_default())?;
+            let found = rt.block_on(sources::search_models(
+                &text("query").unwrap_or_default(),
+                sort,
+                a["gguf_only"].as_bool().unwrap_or(true),
+                25,
+            ))?;
+            Ok(models_text(&found))
         }
         "list_apps" => Ok(apps_text()),
         "add_app" => {
@@ -220,6 +236,24 @@ pub fn add_app(rt: &tokio::runtime::Runtime, name: &str, platforms: &[String], m
     ))
 }
 
+pub fn models_text(found: &[sources::ModelInfo]) -> String {
+    if found.is_empty() {
+        return "No models found.".into();
+    }
+    let mut s = String::new();
+    for m in found {
+        s += &format!(
+            "{}  ({} downloads, {} likes, made {}{})\n",
+            m.link(),
+            sources::human_count(m.downloads),
+            sources::human_count(m.likes),
+            m.made,
+            m.task.as_ref().map(|t| format!(", {t}")).unwrap_or_default()
+        );
+    }
+    s
+}
+
 pub fn apps_text() -> String {
     let have: Vec<String> =
         store::queue().map(|q| q.items.into_iter().filter(|i| i.app).map(|i| i.name).collect()).unwrap_or_default();
@@ -290,7 +324,7 @@ mod tests {
         assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
         assert!(handle(&rt, &json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).is_none());
         let list = handle(&rt, &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 10);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 11);
         let bad = handle(&rt, &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "nope"}})).unwrap();
         assert_eq!(bad["result"]["isError"], true);
         assert_eq!(handle(&rt, &json!({"jsonrpc": "2.0", "id": 4, "method": "x"})).unwrap()["error"]["code"], -32601);

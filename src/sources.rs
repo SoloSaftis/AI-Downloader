@@ -9,7 +9,7 @@ use url::Url;
 
 pub const SITES: &str = "Hugging Face, ModelScope, Civitai, GitHub releases, or a direct link to a file";
 
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct Found {
     pub name: String,
     pub page: String,
@@ -20,8 +20,29 @@ pub struct Found {
 
 impl Found {
     /// Several .gguf files are usually one model in several sizes: then nothing is ticked at first.
+    /// True when the link holds the same model in several sizes, so someone has to choose.
+    /// The image part (mmproj) is not a size, and a model split into parts counts once.
     pub fn several_sizes(&self) -> bool {
-        self.files.iter().filter(|f| f.path.to_lowercase().ends_with(".gguf")).count() > 1
+        let mut sizes = std::collections::HashSet::new();
+        for f in &self.files {
+            let name = f.path.to_lowercase();
+            let file = name.rsplit('/').next().unwrap_or(&name);
+            if !file.ends_with(".gguf") || file.contains("mmproj") {
+                continue;
+            }
+            // "model-Q8_0-00001-of-00003.gguf" and its other parts are one size.
+            let stem = file.trim_end_matches(".gguf");
+            let stem = match stem.rsplit_once("-of-") {
+                Some((before, last)) if last.chars().all(|c| c.is_ascii_digit()) => {
+                    before.rsplit_once('-').map(|(s, _)| s).unwrap_or(before)
+                }
+                _ => stem,
+            };
+            // Parts may also sit in a folder per size: "Q8_0/model-00001-of-00002.gguf".
+            let folder = name.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+            sizes.insert(format!("{folder}/{stem}"));
+        }
+        sizes.len() > 1
     }
 }
 
@@ -161,6 +182,109 @@ async fn json(client: &Client, url: &str) -> Result<Value> {
         }
         StatusCode::NOT_FOUND => bail!("Nothing found at that link. Check that it is right and public."),
         s => bail!("{} answered {}", host(url), s),
+    }
+}
+
+/// How to order the results of a model search.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Sort {
+    #[default]
+    Trending,
+    Downloads,
+    Likes,
+    Newest,
+}
+
+impl Sort {
+    pub const ALL: [Sort; 4] = [Sort::Trending, Sort::Downloads, Sort::Likes, Sort::Newest];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Sort::Trending => "Trending",
+            Sort::Downloads => "Most downloaded",
+            Sort::Likes => "Most liked",
+            Sort::Newest => "Newest",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Sort> {
+        Ok(match s.trim().to_lowercase().as_str() {
+            "" | "trending" => Sort::Trending,
+            "downloads" | "most_downloaded" => Sort::Downloads,
+            "likes" | "most_liked" => Sort::Likes,
+            "newest" | "new" | "latest" => Sort::Newest,
+            _ => bail!("Unknown order {s:?}: use trending, downloads, likes or newest."),
+        })
+    }
+
+    fn api(self) -> &'static str {
+        match self {
+            Sort::Trending => "trendingScore",
+            Sort::Downloads => "downloads",
+            Sort::Likes => "likes",
+            Sort::Newest => "createdAt",
+        }
+    }
+}
+
+/// One model from a search on Hugging Face.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ModelInfo {
+    /// "owner/name"
+    pub id: String,
+    pub downloads: u64,
+    pub likes: u64,
+    /// The day it was made, as "2026-12-20".
+    pub made: String,
+    /// What it does, such as "text-generation", when the page says.
+    pub task: Option<String>,
+}
+
+impl ModelInfo {
+    pub fn link(&self) -> String {
+        format!("https://huggingface.co/{}", self.id)
+    }
+}
+
+/// Searches the models on Hugging Face. `gguf_only` keeps the ones with .gguf files,
+/// which run in LM Studio, Ollama, llama.cpp, Jan and KoboldCpp.
+pub async fn search_models(query: &str, sort: Sort, gguf_only: bool, limit: usize) -> Result<Vec<ModelInfo>> {
+    let mut url = Url::parse("https://huggingface.co/api/models")?;
+    {
+        let mut q = url.query_pairs_mut();
+        if !query.trim().is_empty() {
+            q.append_pair("search", query.trim());
+        }
+        q.append_pair("sort", sort.api());
+        q.append_pair("direction", "-1");
+        q.append_pair("limit", &limit.clamp(1, 100).to_string());
+        if gguf_only {
+            q.append_pair("filter", "gguf");
+        }
+    }
+    let list = json(&client(), url.as_str()).await?;
+    Ok(list
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            Some(ModelInfo {
+                id: m["id"].as_str()?.to_string(),
+                downloads: m["downloads"].as_u64().unwrap_or(0),
+                likes: m["likes"].as_u64().unwrap_or(0),
+                made: m["createdAt"].as_str().unwrap_or("").chars().take(10).collect(),
+                task: m["pipeline_tag"].as_str().map(String::from),
+            })
+        })
+        .collect())
+}
+
+/// 9379864 becomes "9.4 M".
+pub fn human_count(n: u64) -> String {
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..1_000_000 => format!("{:.1} K", n as f64 / 1e3),
+        _ => format!("{:.1} M", n as f64 / 1e6),
     }
 }
 
@@ -474,6 +598,14 @@ mod tests {
         assert_eq!(tidy_name("Muse-Glimmer-1.5-30B-Uncensored-GGUF"), "Muse-Glimmer-1.5-30B-Uncensored");
         assert_eq!(tidy_name("a:b/c?"), "a-b-c-");
         let f = |p: &str| RemoteFile { path: p.into(), ..Default::default() };
+        let found = |names: &[&str]| Found { files: names.iter().map(|n| f(n)).collect(), ..Default::default() };
+        assert!(!found(&["gemma-12b-q4_0.gguf", "mmproj-gemma-12b-q4_0.gguf", "README.md"]).several_sizes());
+        assert!(!found(&["Q8_0/m-Q8_0-00001-of-00002.gguf", "Q8_0/m-Q8_0-00002-of-00002.gguf"]).several_sizes());
+        assert!(
+            !found(&["m-Q8_0-00001-of-00003.gguf", "m-Q8_0-00002-of-00003.gguf", "m-Q8_0-00003-of-00003.gguf"]).several_sizes()
+        );
+        assert!(found(&["m-Q4_K_M.gguf", "m-Q8_0.gguf", "mmproj-F16.gguf"]).several_sizes());
+        assert!(found(&["Q4/m-00001-of-00002.gguf", "Q4/m-00002-of-00002.gguf", "Q8/m-00001-of-00002.gguf"]).several_sizes());
         let files = [f("m-Q4_K_M.gguf"), f("m-Q8_0.gguf"), f("mmproj-F16.gguf"), f("README.md")];
         assert_eq!(pick(&files, &["*q4_k_m*".into(), "mmproj*".into()]).unwrap().len(), 2);
         assert!(pick(&files, &["nothing".into()]).is_err());

@@ -6,6 +6,8 @@ A simple download manager for AI models, for Windows and Linux. Paste a link, ch
 
 ![AI Downloader](assets/screenshot.png)
 
+- **Browse models:** search Hugging Face from the app, sorted by trending, downloads, likes or newest, and pick the files you want.
+- **Keeps the line full:** a few files download at once, and when one download is nearly done the next one already starts.
 - **MCP server** for AI assistants: Settings has ready-made setup lines to copy.
 - **Links from** Hugging Face (models and datasets, and mirrors like hf-mirror.com), ModelScope, Civitai, GitHub releases, or a direct link to any file.
 - **Carries on where it stopped.** Files resume after a lost connection, a restart, or Pause and Resume.
@@ -34,7 +36,7 @@ On GNOME, the tray icon needs the "AppIndicator and KStatusNotifierItem Support"
 
 ## Use
 
-1. Press **Add download** and paste a link, for example `https://huggingface.co/Qwen/Qwen3-0.6B`.
+1. Press **Browse models** and search for a model, then **Choose files**. Or press **Add download** and paste a link, for example `https://huggingface.co/Qwen/Qwen3-0.6B`.
 2. Tick the files you want. When a page has the same model in several sizes (several `.gguf` files), nothing is ticked at first: bigger files give better answers but need more memory.
 3. Press **Add**. That's it.
 
@@ -53,6 +55,9 @@ ai-downloader-cli add <link> [options]         Add a download
     --first              Before everything that is still waiting
     --existing           Use a folder that already has files (keeps those that check out)
     --updates <choice>   When a new version comes out: replace, keep-old or off (default off)
+ai-downloader-cli search [words] [options]     Search the models on Hugging Face
+    --sort <order>       trending (default), downloads, likes or newest
+    --all                Not only models with .gguf files
 ai-downloader-cli apps                         Show the apps that run models offline
 ai-downloader-cli add-app <name> [options]     Download an app and keep it up to date
     --platforms <a,b>    windows, linux and/or mac (default: this computer)
@@ -68,7 +73,7 @@ ai-downloader-cli mcp                          Run the MCP server (stdio)
 
 ## MCP server
 
-`ai-downloader-cli mcp` is an MCP server over stdio. Its tools are `list_downloads`, `inspect_link`, `add_download`, `pause_downloads`, `resume_downloads`, `remove_download`, `list_apps`, `add_app`, `set_updates` and `check_updates`. Downloads it adds show up in the window as well.
+`ai-downloader-cli mcp` is an MCP server over stdio. Its tools are `list_downloads`, `search_models`, `inspect_link`, `add_download`, `pause_downloads`, `resume_downloads`, `remove_download`, `list_apps`, `add_app`, `set_updates` and `check_updates`. Downloads it adds show up in the window as well.
 
 Claude Code:
 
