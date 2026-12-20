@@ -24,8 +24,8 @@ Download the latest release from the [Releases page](../../releases).
 **Linux:** unpack it and run `./install.sh`. That puts the programs in `~/.local/bin` and AI Downloader in your app menu. It needs GTK 3 and a tray (AppIndicator) library, which most desktops have:
 
 ```sh
-sudo apt install libgtk-3-0 libxdo3 libayatana-appindicator3-1   # Debian, Ubuntu
-sudo dnf install gtk3 libxdo libayatana-appindicator-gtk3         # Fedora
+sudo apt install libgtk-3-0 libxdo3 libayatana-appindicator3-1 libxkbcommon-x11-0   # Debian, Ubuntu
+sudo dnf install gtk3 libxdo libayatana-appindicator-gtk3 libxkbcommon-x11         # Fedora
 ```
 
 On GNOME, the tray icon needs the "AppIndicator and KStatusNotifierItem Support" extension. Without a tray, closing the window just closes it; downloads carry on either way.
