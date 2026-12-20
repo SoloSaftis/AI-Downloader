@@ -238,7 +238,7 @@ fn make_tray(
         glib::timeout_add_local(Duration::from_secs(2), move || {
             let tip = shared.lock().unwrap().tooltip.clone();
             let _ = tray.set_tooltip(Some(&tip));
-            let _ = tray.set_title(Some(&tip));
+            tray.set_title(Some(&tip));
             glib::ControlFlow::Continue
         });
         gtk::main();
