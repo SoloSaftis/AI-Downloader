@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=AI Downloader
+Comment=Download AI models in the background
+Exec=ai-downloader
+Icon=ai-downloader
+Categories=Network;FileTransfer;
+StartupWMClass=ai-downloader

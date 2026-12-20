@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Linux libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libxdo-dev libayatana-appindicator3-dev xvfb
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - run: cargo build --release
+      - name: The window starts (Linux, virtual screen)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          export AI_DOWNLOADER_HOME="$RUNNER_TEMP/home"
+          mkdir -p "$AI_DOWNLOADER_HOME" && echo '{"autostart_offered": true}' > "$AI_DOWNLOADER_HOME/config.json"
+          set +e; timeout 10 xvfb-run -a target/release/ai-downloader; code=$?; set -e
+          test "$code" = 124 || { echo "the window exited early with code $code"; exit 1; }
+          target/release/ai-downloader-cli --version
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p dist
+          if [ "$RUNNER_OS" = Windows ]; then
+            mkdir "AI Downloader" && cp target/release/ai-downloader.exe target/release/ai-downloader-cli.exe README.md LICENSE "AI Downloader/"
+            7z a dist/ai-downloader-windows-x64.zip "AI Downloader"
+          else
+            mkdir ai-downloader && cp target/release/ai-downloader target/release/ai-downloader-cli README.md LICENSE assets/icon.png packaging/linux/* ai-downloader/
+            tar czf dist/ai-downloader-linux-x64.tar.gz ai-downloader
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ai-downloader-${{ runner.os }}
+          path: dist/*
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist && sha256sum * > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "AI Downloader $GITHUB_REF_NAME" --generate-notes *
