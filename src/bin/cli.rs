@@ -11,6 +11,7 @@ Usage:
       --files <a,b,...>    Only these files (paths or patterns such as *Q4_K_M*)
       --name <folder>      Folder name (default: the model's name)
       --first              Before everything that is still waiting
+      --existing           Use a folder that already has files (keeps those that check out)
   ai-downloader-cli pause | resume               Pause or carry on
   ai-downloader-cli remove <name>                Take one off the list (files stay)
   ai-downloader-cli folder [path]                Show or change where models go
@@ -42,7 +43,7 @@ fn run() -> Result<()> {
                 option("--files").map(|f| f.split(',').map(|s| s.trim().to_string()).collect()).unwrap_or_default();
             let item = mcp::prepare(&ai_downloader::runtime(), &url, &wanted, option("--name"))?;
             let name = item.name.clone();
-            store::add(item, args.iter().any(|a| a == "--first"))?;
+            store::add(item, args.iter().any(|a| a == "--first"), args.iter().any(|a| a == "--existing"))?;
             println!("Added {name}.");
         }
         Some("pause") => store::set_paused(true)?,

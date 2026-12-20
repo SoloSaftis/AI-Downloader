@@ -93,11 +93,13 @@ impl App {
         let (tx, rx) = channel();
         #[cfg(windows)]
         let window: WindowRef = window_handle(cc);
-        #[cfg(not(windows))]
-        let window: WindowRef = ();
         let show = {
             let ctx = ctx.clone();
-            move || show_window(&ctx, window)
+            #[cfg(windows)]
+            let show = move || show_window(&ctx, window);
+            #[cfg(not(windows))]
+            let show = move || show_window(&ctx, ());
+            show
         };
         let (has_tray, _tray) = make_tray(tx, ctx.clone(), shared.clone(), show.clone());
         if background && !has_tray {
@@ -729,7 +731,7 @@ impl AddDialog {
                         if size > free {
                             self.message = "There is not enough free space for these files.".into();
                         } else {
-                            match store::add(item, self.first) {
+                            match store::add(item, self.first, false) {
                                 Ok(()) => close = true,
                                 Err(e) => self.message = format!("{e:#}"),
                             }
@@ -789,6 +791,23 @@ impl SettingsDialog {
             ui.add_space(6.0);
             ui.checkbox(&mut self.autostart, "Start when I sign in, so downloads carry on after a restart");
             ui.checkbox(&mut self.tray, "Closing the window keeps AI Downloader in the system tray");
+            ui.add_space(10.0);
+            ui.separator();
+            ui.label(RichText::new("MCP server").strong());
+            ui.label(RichText::new("Lets AI assistants such as Claude look at links, add downloads and follow them. Copy one of these into your assistant's setup:").color(DIM));
+            let cli = mcp_command();
+            ui.horizontal(|ui| {
+                if ui.button("Copy for Claude Code").clicked() {
+                    ui.ctx().copy_text(format!("claude mcp add ai-downloader -- \"{cli}\" mcp"));
+                    self.message = "Copied. Paste it in a terminal.".into();
+                }
+                if ui.button("Copy JSON (Claude Desktop, Cursor, ...)").clicked() {
+                    let json = serde_json::json!({"mcpServers": {"ai-downloader": {"command": cli, "args": ["mcp"]}}});
+                    ui.ctx().copy_text(serde_json::to_string_pretty(&json).unwrap_or_default());
+                    self.message = "Copied. Paste it into the assistant's MCP settings file.".into();
+                }
+            });
+            ui.label(RichText::new(format!("Command: \"{cli}\" mcp")).color(DIM).small());
             if !self.message.is_empty() {
                 ui.label(RichText::new(&self.message).color(AMBER));
             }
@@ -803,4 +822,14 @@ impl SettingsDialog {
         });
         close || m.should_close()
     }
+}
+
+/// The command line program next to this one, which runs the MCP server.
+fn mcp_command() -> String {
+    let name = if cfg!(windows) { "ai-downloader-cli.exe" } else { "ai-downloader-cli" };
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join(name)))
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| name.into())
 }

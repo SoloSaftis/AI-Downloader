@@ -6,6 +6,7 @@ A simple download manager for AI models, for Windows and Linux. Paste a link, ch
 
 ![AI Downloader](assets/screenshot.png)
 
+- **MCP server** for AI assistants: Settings has ready-made setup lines to copy.
 - **Links from** Hugging Face (models and datasets, and mirrors like hf-mirror.com), ModelScope, Civitai, GitHub releases, or a direct link to any file.
 - **Carries on where it stopped.** Files resume after a lost connection, a restart, or Pause and Resume.
 - **Checks every file** against the SHA-256 the site publishes, when it publishes one.
@@ -46,6 +47,7 @@ ai-downloader-cli add <link> [options]         Add a download
     --files <a,b,...>    Only these files (paths or patterns such as *Q4_K_M*)
     --name <folder>      Folder name (default: the model's name)
     --first              Before everything that is still waiting
+    --existing           Use a folder that already has files (keeps those that check out)
 ai-downloader-cli pause | resume               Pause or carry on
 ai-downloader-cli remove <name>                Take one off the list (files stay)
 ai-downloader-cli folder [path]                Show or change where models go

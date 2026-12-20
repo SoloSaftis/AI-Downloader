@@ -100,7 +100,7 @@ fn call(rt: &tokio::runtime::Runtime, tool: &str, a: Value) -> Result<String> {
                 .unwrap_or_default();
             let item = prepare(rt, &text("url").unwrap_or_default(), &wanted, text("name"))?;
             let (name, size) = (item.name.clone(), item.size());
-            store::add(item, a["first"].as_bool().unwrap_or(false))?;
+            store::add(item, a["first"].as_bool().unwrap_or(false), false)?;
             Ok(format!(
                 "Added {name} ({}). It is downloading in the background to {}.",
                 human_size(size),

@@ -196,7 +196,8 @@ pub fn set_paused(paused: bool) -> Result<()> {
 }
 
 /// Adds a download. `first` puts it ahead of everything that is still waiting.
-pub fn add(item: Item, first: bool) -> Result<()> {
+/// `existing` allows a folder that already has files: those that check out are kept.
+pub fn add(item: Item, first: bool, existing: bool) -> Result<()> {
     check_name(&item.name)?;
     if item.files.is_empty() {
         bail!("No files were chosen.");
@@ -205,7 +206,7 @@ pub fn add(item: Item, first: bool) -> Result<()> {
         safe_path(&f.path)?;
     }
     let dir = config()?.models_dir.join(&item.name);
-    if fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_some()) {
+    if !existing && fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_some()) {
         bail!("There is already a folder called {}. Choose another name.", item.name);
     }
     let active = if worker_running() { status().active } else { None };
