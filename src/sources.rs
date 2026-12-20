@@ -216,6 +216,7 @@ async fn hugging_face(
                 url: format!("{prefix}/resolve/{sha}/{}", enc(&p)),
                 size: f["size"].as_u64().unwrap_or(0),
                 sha256: f["lfs"]["oid"].as_str().map(String::from),
+                version: None,
                 path: p,
             });
         }
@@ -249,6 +250,7 @@ async fn modelscope(client: &Client, base: &str, repo: &str, path: Option<String
                 url: format!("{base}/models/{repo}/resolve/{rev}/{}", enc(&p)),
                 size: f["Size"].as_u64().unwrap_or(0),
                 sha256: f["Sha256"].as_str().filter(|s| s.len() == 64).map(String::from),
+                version: None,
                 path: p,
             }
         })
@@ -298,6 +300,7 @@ async fn civitai(client: &Client, model: Option<String>, version: Option<String>
             // Civitai gives sizes in KB, rounded: only a guide. The checksum is what counts.
             size: (f["sizeKB"].as_f64().unwrap_or(0.0) * 1024.0).round() as u64,
             sha256: f["hashes"]["SHA256"].as_str().map(|s| s.to_lowercase()),
+            version: None,
         })
         .collect();
     Ok(Found { name: tidy_name(&name), page, files, lmstudio: None })
@@ -305,7 +308,19 @@ async fn civitai(client: &Client, model: Option<String>, version: Option<String>
 
 async fn github(client: &Client, repo: &str, tag: Option<String>) -> Result<Found> {
     let which = tag.as_ref().map(|t| format!("tags/{}", enc(t))).unwrap_or_else(|| "latest".into());
-    let r = json(client, &format!("https://api.github.com/repos/{repo}/releases/{which}")).await?;
+    let mut r = json(client, &format!("https://api.github.com/repos/{repo}/releases/{which}")).await?;
+    // Some projects (llama.cpp) only publish pre-releases, and their "latest" holds next to nothing.
+    if tag.is_none() && r["assets"].as_array().is_none_or(|a| a.len() <= 1) {
+        let list = json(client, &format!("https://api.github.com/repos/{repo}/releases?per_page=10")).await?;
+        if let Some(newest) = list
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|x| x["draft"] != true && x["assets"].as_array().is_some_and(|a| a.len() > 1))
+        {
+            r = newest.clone();
+        }
+    }
     let files = r["assets"]
         .as_array()
         .into_iter()
@@ -315,6 +330,7 @@ async fn github(client: &Client, repo: &str, tag: Option<String>) -> Result<Foun
             url: a["browser_download_url"].as_str().unwrap_or_default().to_string(),
             size: a["size"].as_u64().unwrap_or(0),
             sha256: a["digest"].as_str().and_then(|d| d.strip_prefix("sha256:")).map(String::from),
+            version: None,
         })
         .collect();
     let name = format!("{} {}", repo.split('/').next_back().unwrap_or(repo), r["tag_name"].as_str().unwrap_or(""));
@@ -349,6 +365,12 @@ async fn direct(client: &Client, url: Url) -> Result<Found> {
         })
     });
     let final_url = r.url().clone();
+    // The server's own word for this version of the file, so a new version can be noticed later.
+    let version = h
+        .get(header::ETAG)
+        .or_else(|| h.get(header::LAST_MODIFIED))
+        .and_then(|v| v.to_str().ok())
+        .map(|v| format!("{} {v}", final_url.path()));
     let name = from_header
         .or_else(|| {
             final_url
@@ -363,7 +385,7 @@ async fn direct(client: &Client, url: Url) -> Result<Found> {
     Ok(Found {
         name: folder,
         page: url.to_string(),
-        files: vec![RemoteFile { path: name, url: url.to_string(), size, sha256: None }],
+        files: vec![RemoteFile { path: name, url: url.to_string(), size, sha256: None, version }],
         lmstudio: None,
     })
 }

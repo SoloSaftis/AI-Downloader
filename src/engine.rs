@@ -83,6 +83,7 @@ async fn work() -> Result<()> {
                 store::edit_queue(|q| {
                     if let Some(i) = q.items.iter_mut().find(|i| i.name == item.name) {
                         i.complete = true;
+                        i.old_files.clear();
                     }
                     Ok(())
                 })?;
@@ -145,7 +146,7 @@ async fn report(
 
 pub async fn download_item(client: &Client, item: &Item, progress: &Progress) -> Result<()> {
     let config = store::config()?;
-    let dir = config.models_dir.join(&item.name);
+    let dir = store::item_dir(&config, item);
     tokio::fs::create_dir_all(&dir).await.with_context(|| format!("cannot create {}", dir.display()))?;
     let need = item.size().saturating_sub(store::bytes_on_disk(&dir, item));
     let free = store::free_space(&dir);
@@ -166,6 +167,15 @@ pub async fn download_item(client: &Client, item: &Item, progress: &Progress) ->
     });
     let results: Vec<Result<()>> = stream::iter(jobs).buffer_unordered(config.parallel.clamp(1, 16)).collect().await;
     results.into_iter().collect::<Result<()>>()?;
+    // The new version is complete: the files of the old one can go.
+    let mut c = checked.lock().unwrap().clone();
+    for old in item.old_files.iter().filter(|o| !item.files.iter().any(|f| &f.path == *o)) {
+        if let Ok(p) = store::safe_path(old) {
+            let _ = std::fs::remove_file(dir.join(p));
+        }
+        c.remove(old);
+    }
+    store::save_checked_files(&dir, &c)?;
     if let Some(name) = &item.lmstudio {
         link_into_lm_studio(&dir, name);
     }
@@ -178,7 +188,9 @@ pub async fn fetch(client: &Client, file: &RemoteFile, dest: &Path, progress: &P
         tokio::fs::create_dir_all(parent).await?;
     }
     // Already there from before (for example downloaded by another program): keep it if it checks out.
+    // Only with a checksum: without one, an old version with the same size could pass.
     if let Ok(m) = tokio::fs::metadata(dest).await
+        && file.sha256.is_some()
         && file.size > 0
         && m.len() == file.size
         && verify(dest, file, progress).await.is_ok()

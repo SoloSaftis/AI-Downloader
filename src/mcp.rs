@@ -2,6 +2,7 @@
 //! Start it with `ai-downloader-cli mcp`.
 use crate::sources::{self, Found};
 use crate::store::{self, Item};
+use crate::{apps, updates};
 use crate::{human_size, human_time};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
@@ -74,8 +75,19 @@ fn tools() -> Value {
             "url": link,
             "files": {"type": "array", "items": {"type": "string"}, "description": "File paths or patterns such as \"*Q4_K_M*\". Leave out to get every file."},
             "name": {"type": "string", "description": "Folder name. Leave out to use the model's name."},
-            "first": {"type": "boolean", "description": "Download it before everything that is still waiting."}
+            "first": {"type": "boolean", "description": "Download it before everything that is still waiting."},
+            "keep_updated": {"type": "boolean", "description": "Look for new versions twice a day and download them by themselves."}
          }, "required": ["url"]}, "annotations": {"openWorldHint": true}},
+        {"name": "list_apps", "title": "List apps", "description": "Lists programs that run AI models offline (Ollama, LM Studio, llama.cpp, ...) that can be downloaded and kept up to date.",
+         "inputSchema": {"type": "object", "properties": {}}, "annotations": {"readOnlyHint": true}},
+        {"name": "add_app", "title": "Add an app", "description": "Downloads the newest version of an app from list_apps, and by default keeps it up to date.",
+         "inputSchema": {"type": "object", "properties": {
+            "name": {"type": "string", "description": "The app's name from list_apps."},
+            "platforms": {"type": "array", "items": {"type": "string", "enum": ["windows", "linux", "mac"]}, "description": "Which systems to download it for. Leave out for this computer's system."},
+            "keep_updated": {"type": "boolean", "description": "Default true."}
+         }, "required": ["name"]}, "annotations": {"openWorldHint": true}},
+        {"name": "check_updates", "title": "Look for new versions", "description": "Looks now for new versions of everything that is kept up to date, and downloads them.",
+         "inputSchema": {"type": "object", "properties": {}}, "annotations": {"openWorldHint": true}},
         {"name": "pause_downloads", "title": "Pause", "description": "Pauses all downloads. Finished files are kept and partly downloaded files carry on later.",
          "inputSchema": {"type": "object", "properties": {}}, "annotations": {"idempotentHint": true}},
         {"name": "resume_downloads", "title": "Resume", "description": "Carries on with the downloads.",
@@ -98,14 +110,25 @@ fn call(rt: &tokio::runtime::Runtime, tool: &str, a: Value) -> Result<String> {
                 .as_array()
                 .map(|v| v.iter().filter_map(|s| s.as_str().map(String::from)).collect())
                 .unwrap_or_default();
-            let item = prepare(rt, &text("url").unwrap_or_default(), &wanted, text("name"))?;
+            let keep = a["keep_updated"].as_bool().unwrap_or(false);
+            let item = prepare(rt, &text("url").unwrap_or_default(), &wanted, text("name"), keep)?;
             let (name, size) = (item.name.clone(), item.size());
+            let dir = store::item_dir(&store::config()?, &item);
             store::add(item, a["first"].as_bool().unwrap_or(false), false)?;
-            Ok(format!(
-                "Added {name} ({}). It is downloading in the background to {}.",
-                human_size(size),
-                store::config()?.models_dir.join(&name).display()
-            ))
+            Ok(format!("Added {name} ({}). It is downloading in the background to {}.", human_size(size), dir.display()))
+        }
+        "list_apps" => Ok(apps_text()),
+        "add_app" => {
+            let name = text("name").unwrap_or_default();
+            let platforms: Vec<String> = a["platforms"]
+                .as_array()
+                .map(|v| v.iter().filter_map(|s| s.as_str().map(String::from)).collect())
+                .unwrap_or_else(|| vec![apps::this_platform().to_string()]);
+            add_app(rt, &name, &platforms, a["keep_updated"].as_bool().unwrap_or(true))
+        }
+        "check_updates" => {
+            let news = rt.block_on(updates::check(true))?;
+            Ok(if news.is_empty() { "Everything is up to date.".into() } else { news.join("\n") })
         }
         "pause_downloads" => {
             store::set_paused(true)?;
@@ -125,7 +148,13 @@ fn call(rt: &tokio::runtime::Runtime, tool: &str, a: Value) -> Result<String> {
 }
 
 /// Shared by MCP and the command line.
-pub fn prepare(rt: &tokio::runtime::Runtime, url: &str, wanted: &[String], name: Option<String>) -> Result<Item> {
+pub fn prepare(
+    rt: &tokio::runtime::Runtime,
+    url: &str,
+    wanted: &[String],
+    name: Option<String>,
+    keep_updated: bool,
+) -> Result<Item> {
     let found = rt.block_on(sources::inspect(url))?;
     let files = if wanted.is_empty() {
         if found.several_sizes() {
@@ -139,13 +168,48 @@ pub fn prepare(rt: &tokio::runtime::Runtime, url: &str, wanted: &[String], name:
         sources::pick(&found.files, wanted)?
     };
     let gguf = files.iter().any(|f| f.path.to_lowercase().ends_with(".gguf"));
+    let update = keep_updated.then(|| store::Update {
+        sources: vec![store::Source { link: url.trim().into(), patterns: wanted.to_vec(), folder: String::new() }],
+    });
     Ok(Item {
         name: name.unwrap_or(found.name),
         page: found.page,
         files,
-        complete: false,
         lmstudio: found.lmstudio.filter(|_| gguf),
+        update,
+        last_checked: store::now(),
+        ..Default::default()
     })
+}
+
+/// Shared by MCP and the command line.
+pub fn add_app(rt: &tokio::runtime::Runtime, name: &str, platforms: &[String], keep_updated: bool) -> Result<String> {
+    let Some(app) = apps::find(name) else { bail!("There is no app called {name:?}.\n\n{}", apps_text()) };
+    let platforms: Vec<&str> = platforms.iter().map(String::as_str).collect();
+    if let Some(bad) = platforms.iter().find(|p| !apps::PLATFORMS.iter().any(|(id, _)| id == *p)) {
+        bail!("Unknown system {bad:?}: use windows, linux or mac.");
+    }
+    let item = rt.block_on(apps::prepare(app, &platforms, keep_updated))?;
+    let (size, dir) = (item.size(), store::item_dir(&store::config()?, &item));
+    store::add(item, true, true)?;
+    Ok(format!(
+        "Added {} ({}) for {}. It downloads to {}{}.",
+        app.name,
+        human_size(size),
+        platforms.join(", "),
+        dir.display(),
+        if keep_updated { " and is kept up to date" } else { "" }
+    ))
+}
+
+pub fn apps_text() -> String {
+    let have: Vec<String> =
+        store::queue().map(|q| q.items.into_iter().filter(|i| i.app).map(|i| i.name).collect()).unwrap_or_default();
+    let mut s = String::from("Apps that run AI models offline:\n");
+    for a in apps::APPS {
+        s += &format!("  {:<10} {}{}\n", a.name, a.about, if have.iter().any(|h| h == a.name) { " (in your list)" } else { "" });
+    }
+    s
 }
 
 pub fn files_text(f: &Found) -> String {
@@ -178,7 +242,7 @@ pub fn list_text(s: &store::Snapshot) -> String {
             pct.floor(),
             human_size(r.done_bytes),
             human_size(r.total_bytes),
-            r.phase.label(),
+            r.status(),
             r.seconds_left.map(|s| format!("done in {}", human_time(s))).or_else(|| r.problem.clone()).unwrap_or_default()
         );
     }
@@ -208,7 +272,7 @@ mod tests {
         assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
         assert!(handle(&rt, &json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).is_none());
         let list = handle(&rt, &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})).unwrap();
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 6);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 9);
         let bad = handle(&rt, &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "nope"}})).unwrap();
         assert_eq!(bad["result"]["isError"], true);
         assert_eq!(handle(&rt, &json!({"jsonrpc": "2.0", "id": 4, "method": "x"})).unwrap()["error"]["code"], -32601);

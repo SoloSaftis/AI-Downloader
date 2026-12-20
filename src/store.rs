@@ -16,6 +16,26 @@ pub struct RemoteFile {
     pub size: u64,
     #[serde(default)]
     pub sha256: Option<String>,
+    /// What the server says about the file's version (ETag or date), when there is no checksum.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+/// Where a download that is kept up to date comes from.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Source {
+    pub link: String,
+    /// Which files to take; empty means all of them.
+    #[serde(default)]
+    pub patterns: Vec<String>,
+    /// Subfolder for these files, such as "windows".
+    #[serde(default)]
+    pub folder: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Update {
+    pub sources: Vec<Source>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -30,6 +50,18 @@ pub struct Item {
     /// `owner/model` when the finished folder should be linked into LM Studio.
     #[serde(default)]
     pub lmstudio: Option<String>,
+    /// A program rather than a model: it goes to the apps folder.
+    #[serde(default)]
+    pub app: bool,
+    /// Set when new versions should be downloaded by themselves.
+    #[serde(default)]
+    pub update: Option<Update>,
+    /// Files of the previous version, removed once the new one is complete.
+    #[serde(default)]
+    pub old_files: Vec<String>,
+    /// When the site was last asked for a new version (seconds since 1970).
+    #[serde(default)]
+    pub last_checked: u64,
 }
 
 impl Item {
@@ -50,6 +82,10 @@ pub struct Queue {
 #[serde(default)]
 pub struct Config {
     pub models_dir: PathBuf,
+    /// Where programs (Ollama, LM Studio, ...) go.
+    pub apps_dir: PathBuf,
+    /// How often downloads that are kept up to date look for a new version.
+    pub update_hours: u64,
     /// Files downloaded at the same time.
     pub parallel: usize,
     /// Closing the window leaves AI Downloader in the system tray.
@@ -62,6 +98,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             models_dir: dirs::home_dir().unwrap_or_default().join("AI-Models"),
+            apps_dir: dirs::home_dir().unwrap_or_default().join("AI-Apps"),
+            update_hours: 12,
             parallel: 4,
             tray: true,
             autostart_offered: false,
@@ -205,7 +243,7 @@ pub fn add(item: Item, first: bool, existing: bool) -> Result<()> {
     for f in &item.files {
         safe_path(&f.path)?;
     }
-    let dir = config()?.models_dir.join(&item.name);
+    let dir = item_dir(&config()?, &item);
     if !existing && fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_some()) {
         bail!("There is already a folder called {}. Choose another name.", item.name);
     }
@@ -221,6 +259,11 @@ pub fn add(item: Item, first: bool, existing: bool) -> Result<()> {
         Ok(q.paused)
     })?;
     if paused { Ok(()) } else { start_worker() }
+}
+
+/// The folder of one download.
+pub fn item_dir(config: &Config, item: &Item) -> PathBuf {
+    if item.app { config.apps_dir.join(&item.name) } else { config.models_dir.join(&item.name) }
 }
 
 /// Takes a download off the list. Files stay on disk.
@@ -332,6 +375,14 @@ pub struct Row {
     /// Seconds from now until this one is finished.
     pub seconds_left: Option<f64>,
     pub problem: Option<String>,
+    pub app: bool,
+    pub keep_updated: bool,
+}
+
+impl Row {
+    pub fn status(&self) -> &'static str {
+        if self.phase == Phase::Done && self.keep_updated { "Up to date" } else { self.phase.label() }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -343,6 +394,7 @@ pub struct Snapshot {
     pub bytes_left: u64,
     pub free_bytes: u64,
     pub models_dir: PathBuf,
+    pub apps_dir: PathBuf,
 }
 
 pub fn snapshot() -> Result<Snapshot> {
@@ -352,14 +404,14 @@ pub fn snapshot() -> Result<Snapshot> {
     let mut ahead = 0;
     // The active download comes first, whatever its place in the list.
     if let Some(a) = q.items.iter().find(|i| Some(&i.name) == st.active.as_ref()) {
-        ahead = a.size().saturating_sub(bytes_on_disk(&config.models_dir.join(&a.name), a));
+        ahead = a.size().saturating_sub(bytes_on_disk(&item_dir(&config, a), a));
     }
     let mut left = 0;
     let rows = q
         .items
         .iter()
         .map(|i| {
-            let done = bytes_on_disk(&config.models_dir.join(&i.name), i);
+            let done = bytes_on_disk(&item_dir(&config, i), i);
             let problem = st.problems.iter().find(|p| p.0 == i.name).map(|p| p.1.clone());
             let active = st.active.as_ref() == Some(&i.name);
             let phase = if i.complete {
@@ -389,6 +441,8 @@ pub fn snapshot() -> Result<Snapshot> {
                 done_bytes: done,
                 total_bytes: i.size(),
                 problem,
+                app: i.app,
+                keep_updated: i.update.is_some(),
                 seconds_left: match phase {
                     Phase::Downloading => speed.map(|s| rest as f64 / s),
                     Phase::Waiting => speed.map(|s| ahead as f64 / s),
@@ -405,6 +459,7 @@ pub fn snapshot() -> Result<Snapshot> {
         bytes_left: left,
         free_bytes: free_space(&config.models_dir),
         models_dir: config.models_dir,
+        apps_dir: config.apps_dir,
     })
 }
 

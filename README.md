@@ -13,6 +13,8 @@ A simple download manager for AI models, for Windows and Linux. Paste a link, ch
 - **Lives in the system tray.** Closing the window keeps it running; the tray tooltip shows the progress.
 - **Keeps the computer awake** while it downloads (the screen can still turn off), and starts again when you sign in.
 - **Shows the real progress:** speed, time left for each download, and free disk space.
+- **Apps to run the models:** Ollama, LM Studio, llama.cpp, Jan, KoboldCpp and ArtCraft for Windows, Linux and macOS, straight from their makers.
+- **Keep up to date:** apps, and any download you choose, look for a new version twice a day; it is downloaded by itself and the old files are removed once it is complete.
 - **LM Studio:** GGUF models can be linked into LM Studio's models folder, without a second copy.
 
 ## Install
@@ -38,6 +40,8 @@ On GNOME, the tray icon needs the "AppIndicator and KStatusNotifierItem Support"
 
 Each download gets its own folder in the models folder, which is `AI-Models` in your home folder unless you change it in **Settings**. The **×** takes a download off the list; files already downloaded stay on disk.
 
+**Apps** lists programs that run the models offline. Tick the systems you want each one for (this computer's is ticked) and press **Add**. With **Keep up to date** ticked, new versions arrive by themselves. Apps go to `AI-Apps` in your home folder, one folder per app with a folder per system inside; Settings can change that, and has **Look now** to look for new versions straight away.
+
 ## Command line
 
 ```text
@@ -48,6 +52,13 @@ ai-downloader-cli add <link> [options]         Add a download
     --name <folder>      Folder name (default: the model's name)
     --first              Before everything that is still waiting
     --existing           Use a folder that already has files (keeps those that check out)
+    --keep-updated       Look for new versions twice a day and download them
+ai-downloader-cli apps                         Show the apps that run models offline
+ai-downloader-cli add-app <name> [options]     Download an app and keep it up to date
+    --platforms <a,b>    windows, linux and/or mac (default: this computer)
+    --no-updates         Download it once only
+ai-downloader-cli update                       Look for new versions now
+ai-downloader-cli apps-folder [path]           Show or change where apps go
 ai-downloader-cli pause | resume               Pause or carry on
 ai-downloader-cli remove <name>                Take one off the list (files stay)
 ai-downloader-cli folder [path]                Show or change where models go
@@ -56,7 +67,7 @@ ai-downloader-cli mcp                          Run the MCP server (stdio)
 
 ## MCP server
 
-`ai-downloader-cli mcp` is an MCP server over stdio. Its tools are `list_downloads`, `inspect_link`, `add_download`, `pause_downloads`, `resume_downloads` and `remove_download`. Downloads it adds show up in the window as well.
+`ai-downloader-cli mcp` is an MCP server over stdio. Its tools are `list_downloads`, `inspect_link`, `add_download`, `pause_downloads`, `resume_downloads`, `remove_download`, `list_apps`, `add_app` and `check_updates`. Downloads it adds show up in the window as well.
 
 Claude Code:
 

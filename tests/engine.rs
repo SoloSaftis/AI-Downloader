@@ -54,7 +54,7 @@ async fn resumes_and_checks() {
     let dir = std::env::temp_dir().join(format!("ai-downloader-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let dest = dir.join("sub").join("model.bin");
-    let file = RemoteFile { path: "sub/model.bin".into(), url, size: body.len() as u64, sha256: Some(sha) };
+    let file = RemoteFile { path: "sub/model.bin".into(), url, size: body.len() as u64, sha256: Some(sha), version: None };
     let client = ai_downloader::sources::client();
     let progress = Progress::default();
 

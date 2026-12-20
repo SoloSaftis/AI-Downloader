@@ -1,9 +1,11 @@
 //! AI Downloader: the parts shared by the window, the command line and the MCP server.
+pub mod apps;
 pub mod autostart;
 pub mod engine;
 pub mod mcp;
 pub mod sources;
 pub mod store;
+pub mod updates;
 
 pub fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("start runtime")

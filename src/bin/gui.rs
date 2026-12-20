@@ -1,7 +1,7 @@
 //! The AI Downloader window and tray icon. `--background` starts in the tray only.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 use ai_downloader::store::{self, Item, Phase, Snapshot};
-use ai_downloader::{autostart, engine, human_size, human_time, sources};
+use ai_downloader::{apps, autostart, engine, human_size, human_time, sources};
 use eframe::egui::{self, Align, Color32, CornerRadius, Layout, RichText, Stroke, Vec2};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -17,6 +17,7 @@ const DIM: Color32 = Color32::from_rgb(0xB8, 0xB8, 0xB8);
 const BLUE: Color32 = Color32::from_rgb(0x6E, 0xA8, 0xFE);
 const ACCENT: Color32 = Color32::from_rgb(0x2F, 0x6F, 0xDE);
 const GREEN: Color32 = Color32::from_rgb(0x6C, 0xCB, 0x7F);
+const VIOLET: Color32 = Color32::from_rgb(0xB3, 0x9D, 0xFF);
 const AMBER: Color32 = Color32::from_rgb(0xF0, 0xB9, 0x5A);
 
 fn main() {
@@ -65,6 +66,7 @@ struct App {
     quitting: bool,
     add: Option<AddDialog>,
     settings: Option<SettingsDialog>,
+    apps: Option<AppsDialog>,
     confirm_remove: Option<String>,
     confirm_pause: bool,
     error: Option<String>,
@@ -113,6 +115,7 @@ impl App {
             quitting: false,
             add: None,
             settings: None,
+            apps: None,
             confirm_remove: None,
             confirm_pause: false,
             error: None,
@@ -251,7 +254,12 @@ fn make_tray(
 fn start_poller(ctx: egui::Context, shared: Arc<Mutex<Shared>>, show: impl Fn() + Send + 'static) {
     std::thread::spawn(move || {
         let mut last_start: Option<Instant> = None;
+        let mut last_update_check: Option<Instant> = None;
         loop {
+            if last_update_check.is_none_or(|t| t.elapsed() > Duration::from_secs(15 * 60)) {
+                last_update_check = Some(Instant::now());
+                std::thread::spawn(|| ai_downloader::runtime().block_on(ai_downloader::updates::check(false)));
+            }
             let snap = store::snapshot().map_err(|e| format!("{e:#}"));
             if let Ok(s) = &snap {
                 let open = s.rows.iter().any(|r| r.phase != Phase::Done);
@@ -411,6 +419,9 @@ impl App {
                 if ui.add(accent_button("Add download")).clicked() {
                     self.add = Some(AddDialog::new());
                 }
+                if ui.button("Apps").on_hover_text("Programs that run the models: Ollama, LM Studio, llama.cpp, ...").clicked() {
+                    self.apps = Some(AppsDialog::new(s));
+                }
                 let label = if s.paused { "Resume" } else { "Pause" };
                 if ui.add_enabled(open > 0, egui::Button::new(label)).clicked() {
                     if s.paused {
@@ -434,7 +445,10 @@ impl App {
         if s.rows.is_empty() {
             ui.add_space(40.0);
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new("Press Add download and paste a link to a model.").color(DIM));
+                ui.label(
+                    RichText::new("Press Add download and paste a link to a model, or Apps for a program to run them.")
+                        .color(DIM),
+                );
                 ui.label(RichText::new(format!("Works with {}.", sources::SITES)).color(DIM).small());
             });
             return;
@@ -471,6 +485,9 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
                     cell(ui, 0, &mut |ui| {
+                        if r.app {
+                            ui.label(RichText::new("APP").color(VIOLET).small().strong());
+                        }
                         ui.add(egui::Label::new(&r.name).truncate()).on_hover_text(&r.page);
                     });
                     cell(ui, 1, &mut |ui| {
@@ -492,7 +509,8 @@ impl App {
                         ui.label(r.seconds_left.map(human_time).unwrap_or_default());
                     });
                     cell(ui, 5, &mut |ui| {
-                        let l = ui.label(RichText::new(r.phase.label()).color(color));
+                        let l = ui.label(RichText::new(r.status()).color(color));
+                        let l = if r.keep_updated { l.on_hover_text("New versions are downloaded by themselves.") } else { l };
                         if let Some(p) = &r.problem {
                             l.on_hover_text(p);
                         }
@@ -565,6 +583,11 @@ impl App {
         {
             self.settings = None;
         }
+        if let Some(d) = &mut self.apps
+            && d.show(ctx)
+        {
+            self.apps = None;
+        }
     }
 }
 
@@ -606,6 +629,7 @@ struct AddDialog {
     name: String,
     first: bool,
     lmstudio: bool,
+    keep_updated: bool,
     focus: bool,
 }
 
@@ -620,6 +644,7 @@ impl AddDialog {
             name: String::new(),
             first: false,
             lmstudio: true,
+            keep_updated: false,
             focus: true,
         }
     }
@@ -701,6 +726,8 @@ impl AddDialog {
                     if f.lmstudio.is_some() {
                         ui.checkbox(&mut self.lmstudio, "Show in LM Studio");
                     }
+                    ui.checkbox(&mut self.keep_updated, "Keep up to date")
+                        .on_hover_text("Looks for a new version twice a day and downloads it; the old files are removed after.");
                 });
             }
             ui.add_space(8.0);
@@ -721,12 +748,17 @@ impl AddDialog {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.add_enabled(!chosen.is_empty(), accent_button("Add")).clicked() {
                         let f = self.found.as_ref().unwrap();
+                        let update = self
+                            .keep_updated
+                            .then(|| store::Update { sources: vec![ai_downloader::updates::source_for(&self.link, f, &chosen)] });
                         let item = Item {
                             name: self.name.trim().to_string(),
                             page: f.page.clone(),
                             files: chosen.clone(),
-                            complete: false,
                             lmstudio: f.lmstudio.clone().filter(|_| self.lmstudio),
+                            update,
+                            last_checked: store::now(),
+                            ..Default::default()
                         };
                         if size > free {
                             self.message = "There is not enough free space for these files.".into();
@@ -749,6 +781,8 @@ impl AddDialog {
 
 struct SettingsDialog {
     folder: String,
+    apps_folder: String,
+    checking: Option<Receiver<String>>,
     autostart: bool,
     tray: bool,
     message: String,
@@ -757,16 +791,25 @@ struct SettingsDialog {
 impl SettingsDialog {
     fn new() -> Self {
         let c = store::config().unwrap_or_default();
-        Self { folder: c.models_dir.display().to_string(), autostart: autostart::enabled(), tray: c.tray, message: String::new() }
+        Self {
+            folder: c.models_dir.display().to_string(),
+            apps_folder: c.apps_dir.display().to_string(),
+            checking: None,
+            autostart: autostart::enabled(),
+            tray: c.tray,
+            message: String::new(),
+        }
     }
 
     fn save(&self) -> anyhow::Result<()> {
         let path = std::path::PathBuf::from(self.folder.trim());
-        if !path.is_absolute() {
+        let apps = std::path::PathBuf::from(self.apps_folder.trim());
+        if !path.is_absolute() || !apps.is_absolute() {
             anyhow::bail!("Choose a full folder path.");
         }
         let mut c = store::config()?;
         c.models_dir = path;
+        c.apps_dir = apps;
         c.tray = self.tray;
         store::save_config(&c)?;
         autostart::set(self.autostart)
@@ -774,6 +817,12 @@ impl SettingsDialog {
 
     fn show(&mut self, ctx: &egui::Context) -> bool {
         let mut close = false;
+        if let Some(rx) = &self.checking
+            && let Ok(m) = rx.try_recv()
+        {
+            self.message = m;
+            self.checking = None;
+        }
         let m = egui::Modal::new(egui::Id::new("settings")).frame(dialog_frame(ctx)).show(ctx, |ui| {
             ui.set_width(580.0);
             ui.label(RichText::new("Settings").size(18.0).strong());
@@ -788,6 +837,32 @@ impl SettingsDialog {
                 ui.add_sized([ui.available_width(), 28.0], egui::TextEdit::singleline(&mut self.folder));
             });
             ui.label(RichText::new("Each download gets its own folder in there.").color(DIM).small());
+            ui.add_space(4.0);
+            ui.label("Apps go to");
+            ui.horizontal(|ui| {
+                if ui.button("Browse").clicked()
+                    && let Some(p) = rfd::FileDialog::new().set_directory(&self.apps_folder).pick_folder()
+                {
+                    self.apps_folder = p.display().to_string();
+                }
+                ui.add_sized([ui.available_width(), 28.0], egui::TextEdit::singleline(&mut self.apps_folder));
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Downloads marked Keep up to date look for new versions every 12 hours.").color(DIM).small());
+                if ui.add_enabled(self.checking.is_none(), egui::Button::new("Look now")).clicked() {
+                    let (tx, rx) = channel();
+                    std::thread::spawn(move || {
+                        let r = ai_downloader::runtime().block_on(ai_downloader::updates::check(true));
+                        let _ = tx.send(match r {
+                            Ok(n) if n.is_empty() => "Everything is up to date.".into(),
+                            Ok(n) => n.join("\n"),
+                            Err(e) => format!("{e:#}"),
+                        });
+                    });
+                    self.checking = Some(rx);
+                    self.message = "Looking for new versions...".into();
+                }
+            });
             ui.add_space(6.0);
             ui.checkbox(&mut self.autostart, "Start when I sign in, so downloads carry on after a restart");
             ui.checkbox(&mut self.tray, "Closing the window keeps AI Downloader in the system tray");
@@ -821,6 +896,99 @@ impl SettingsDialog {
             }
         });
         close || m.should_close()
+    }
+}
+
+/// Programs that run the models, with the systems to download them for.
+struct AppsDialog {
+    platforms: Vec<[bool; 3]>,
+    keep_updated: bool,
+    have: Vec<String>,
+    busy: Option<(usize, Receiver<Result<Item, String>>)>,
+    message: String,
+}
+
+impl AppsDialog {
+    fn new(s: &Snapshot) -> Self {
+        let here = apps::PLATFORMS.iter().position(|p| p.0 == apps::this_platform()).unwrap_or(0);
+        let mut mine = [false; 3];
+        mine[here] = true;
+        Self {
+            platforms: vec![mine; apps::APPS.len()],
+            keep_updated: true,
+            have: s.rows.iter().filter(|r| r.app).map(|r| r.name.clone()).collect(),
+            busy: None,
+            message: format!("They go to {}.", s.apps_dir.display()),
+        }
+    }
+
+    fn show(&mut self, ctx: &egui::Context) -> bool {
+        if let Some((n, rx)) = &self.busy
+            && let Ok(r) = rx.try_recv()
+        {
+            let app = &apps::APPS[*n];
+            self.message = match r.map_err(anyhow::Error::msg).and_then(|item| store::add(item, true, true)) {
+                Ok(()) => {
+                    self.have.push(app.name.to_string());
+                    format!("{} was added and is downloading.", app.name)
+                }
+                Err(e) => format!("{}: {e:#}", app.name),
+            };
+            self.busy = None;
+        }
+        let mut close = false;
+        let m = egui::Modal::new(egui::Id::new("apps")).frame(dialog_frame(ctx)).show(ctx, |ui| {
+            ui.set_width(700.0);
+            ui.label(RichText::new("Apps for running AI models offline").size(18.0).strong());
+            ui.label(RichText::new("Each comes straight from its makers. Tick the systems you want it for.").color(DIM));
+            ui.add_space(6.0);
+            for (n, app) in apps::APPS.iter().enumerate() {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(330.0);
+                        ui.label(RichText::new(app.name).strong());
+                        ui.add(egui::Label::new(RichText::new(app.about).color(DIM).small()).wrap());
+                    });
+                    for (k, (_, label)) in apps::PLATFORMS.iter().enumerate() {
+                        ui.checkbox(&mut self.platforms[n][k], *label);
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if self.have.iter().any(|h| h == app.name) {
+                            ui.label(RichText::new("In the list").color(GREEN));
+                        } else if matches!(&self.busy, Some((b, _)) if *b == n) {
+                            ui.spinner();
+                        } else {
+                            let any = self.platforms[n].iter().any(|t| *t);
+                            if ui.add_enabled(any && self.busy.is_none(), egui::Button::new("Add")).clicked() {
+                                let chosen: Vec<&'static str> =
+                                    apps::PLATFORMS.iter().zip(self.platforms[n]).filter(|(_, t)| *t).map(|(p, _)| p.0).collect();
+                                let keep = self.keep_updated;
+                                let (tx, rx) = channel();
+                                std::thread::spawn(move || {
+                                    let r = ai_downloader::runtime().block_on(apps::prepare(&apps::APPS[n], &chosen, keep));
+                                    let _ = tx.send(r.map_err(|e| format!("{e:#}")));
+                                });
+                                self.busy = Some((n, rx));
+                                self.message = format!("Looking up the newest {}...", app.name);
+                            }
+                        }
+                    });
+                });
+            }
+            ui.separator();
+            ui.checkbox(
+                &mut self.keep_updated,
+                "Keep up to date: download new versions by themselves, and remove the old ones after",
+            );
+            ui.label(RichText::new(&self.message).color(DIM));
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                if ui.button("Close").clicked() {
+                    close = true;
+                }
+            });
+        });
+        close || (m.should_close() && self.busy.is_none())
     }
 }
 
