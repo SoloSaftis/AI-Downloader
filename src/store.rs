@@ -57,6 +57,14 @@ impl Mode {
         }
     }
 
+    pub fn short(self) -> &'static str {
+        match self {
+            Mode::Replace => "Replace old version",
+            Mode::KeepOld => "Keep old versions too",
+            Mode::Off => "Don't update",
+        }
+    }
+
     /// The word used on the command line and over MCP.
     pub fn word(self) -> &'static str {
         match self {

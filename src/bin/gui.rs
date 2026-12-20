@@ -40,8 +40,8 @@ fn main() {
             .with_title("AI Downloader")
             .with_app_id("ai-downloader")
             .with_icon(icon)
-            .with_inner_size([1000.0, 560.0])
-            .with_min_inner_size([780.0, 320.0])
+            .with_inner_size([1200.0, 640.0])
+            .with_min_inner_size([940.0, 520.0])
             .with_visible(!background),
         ..Default::default()
     };
@@ -70,6 +70,8 @@ struct App {
     confirm_remove: Option<String>,
     confirm_pause: bool,
     error: Option<String>,
+    /// From AI_DOWNLOADER_OPEN, for screenshots and checks: add, add:<link>, apps, settings, pause, remove:<name>.
+    open_on_start: Option<String>,
     #[cfg(windows)]
     tray: Option<tray_icon::TrayIcon>,
     _lock: std::fs::File,
@@ -119,6 +121,7 @@ impl App {
             confirm_remove: None,
             confirm_pause: false,
             error: None,
+            open_on_start: std::env::var("AI_DOWNLOADER_OPEN").ok(),
             #[cfg(windows)]
             tray: _tray,
             _lock: lock,
@@ -322,6 +325,8 @@ fn style(ctx: &egui::Context) {
         }
         s.spacing.button_padding = Vec2::new(14.0, 6.0);
         s.spacing.item_spacing = Vec2::new(8.0, 8.0);
+        // Scroll bars stay visible, so a list that goes on below is easy to see.
+        s.spacing.scroll = egui::style::ScrollStyle::solid();
         for (t, size) in [
             (egui::TextStyle::Body, 15.0),
             (egui::TextStyle::Button, 15.0),
@@ -375,7 +380,12 @@ impl eframe::App for App {
                 ui.heading("Could not read the downloads");
                 ui.label(RichText::new(e).color(DIM));
             }
-            Some(Ok(s)) => self.main_view(ui, &s),
+            Some(Ok(s)) => {
+                if let Some(what) = self.open_on_start.take() {
+                    self.open(&what, &s);
+                }
+                self.main_view(ui, &s)
+            }
         });
         self.dialogs(ctx);
         ctx.request_repaint_after(Duration::from_secs(1));
@@ -389,58 +399,51 @@ fn accent_button(text: &str) -> egui::Button<'static> {
 impl App {
     fn main_view(&mut self, ui: &mut egui::Ui, s: &Snapshot) {
         let open = s.rows.iter().filter(|r| r.phase != Phase::Done).count();
-        ui.horizontal(|ui| {
+        let (headline, sub) = {
+            let headline = if s.rows.is_empty() {
+                "Nothing to download yet".to_string()
+            } else if open == 0 {
+                "Everything is downloaded".into()
+            } else if s.paused {
+                "Paused".into()
+            } else if !s.running {
+                "Starting...".into()
+            } else if let Some(b) = s.bytes_per_second {
+                format!("Downloading at {:.1} MB/s, all done in {}", b / 1e6, human_time(s.bytes_left as f64 / b))
+            } else {
+                "Downloading".into()
+            };
+            let mut sub = String::new();
+            if open > 0 {
+                sub += &format!("{} to go.  ", human_size(s.bytes_left));
+            }
+            sub += &format!("{} free.", human_size(s.free_bytes));
+            if s.running && open > 0 {
+                sub += "  The computer stays awake until it is finished.";
+            }
+            (headline, sub)
+        };
+        let width = |t: &str, size: f32| ui.painter().layout_no_wrap(t.into(), egui::FontId::proportional(size), TEXT).size().x;
+        // Room for the buttons; when the text needs more, the buttons move to a row of their own.
+        let narrow = width(&headline, 22.0).max(width(&sub, 15.0)) + 600.0 > ui.available_width();
+        let text = |ui: &mut egui::Ui| {
             ui.vertical(|ui| {
-                let headline = if s.rows.is_empty() {
-                    "Nothing to download yet".to_string()
-                } else if open == 0 {
-                    "Everything is downloaded".into()
-                } else if s.paused {
-                    "Paused".into()
-                } else if !s.running {
-                    "Starting...".into()
-                } else if let Some(b) = s.bytes_per_second {
-                    format!("Downloading at {:.1} MB/s, all done in {}", b / 1e6, human_time(s.bytes_left as f64 / b))
-                } else {
-                    "Downloading".into()
-                };
-                ui.label(RichText::new(headline).size(22.0).strong());
-                let mut sub = String::new();
-                if open > 0 {
-                    sub += &format!("{} to go.  ", human_size(s.bytes_left));
-                }
-                sub += &format!("{} free.", human_size(s.free_bytes));
-                if s.running && open > 0 {
-                    sub += "  The computer stays awake until it is finished.";
-                }
-                ui.label(RichText::new(sub).color(DIM));
+                ui.label(RichText::new(headline.as_str()).size(22.0).strong());
+                ui.label(RichText::new(sub.as_str()).color(DIM));
             });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.add(accent_button("Add download")).clicked() {
-                    self.add = Some(AddDialog::new());
-                }
-                if ui.button("Apps").on_hover_text("Programs that run the models: Ollama, LM Studio, llama.cpp, ...").clicked() {
-                    self.apps = Some(AppsDialog::new(s));
-                }
-                let label = if s.paused { "Resume" } else { "Pause" };
-                if ui.add_enabled(open > 0, egui::Button::new(label)).clicked() {
-                    if s.paused {
-                        if let Err(e) = store::set_paused(false) {
-                            self.error = Some(format!("{e:#}"));
-                        }
-                    } else {
-                        self.confirm_pause = true;
-                    }
-                }
-                if ui.button("Open folder").clicked() {
-                    let _ = std::fs::create_dir_all(&s.models_dir);
-                    let _ = open::that_detached(&s.models_dir);
-                }
-                if ui.button("Settings").clicked() {
-                    self.settings = Some(SettingsDialog::new());
-                }
+        };
+        if narrow {
+            text(ui);
+            ui.add_space(4.0);
+            ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 36.0), Layout::right_to_left(Align::Center), |ui| {
+                self.header_buttons(ui, s, open)
             });
-        });
+        } else {
+            ui.horizontal(|ui| {
+                text(ui);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.header_buttons(ui, s, open));
+            });
+        }
         ui.add_space(14.0);
         if s.rows.is_empty() {
             ui.add_space(40.0);
@@ -529,6 +532,52 @@ impl App {
                 });
             }
         });
+    }
+
+    fn open(&mut self, what: &str, s: &Snapshot) {
+        let (kind, arg) = what.split_once(':').unwrap_or((what, ""));
+        match kind {
+            "add" => {
+                let mut d = AddDialog::new();
+                if !arg.is_empty() {
+                    d.link = arg.to_string();
+                    d.look();
+                }
+                self.add = Some(d);
+            }
+            "apps" => self.apps = Some(AppsDialog::new(s)),
+            "settings" => self.settings = Some(SettingsDialog::new()),
+            "pause" => self.confirm_pause = true,
+            "remove" => self.confirm_remove = Some(arg.to_string()),
+            "error" => self.error = Some(arg.to_string()),
+            _ => {}
+        }
+    }
+
+    fn header_buttons(&mut self, ui: &mut egui::Ui, s: &Snapshot, open: usize) {
+        if ui.add(accent_button("Add download")).clicked() {
+            self.add = Some(AddDialog::new());
+        }
+        if ui.button("Apps").on_hover_text("Programs that run the models: Ollama, LM Studio, llama.cpp, ...").clicked() {
+            self.apps = Some(AppsDialog::new(s));
+        }
+        let label = if s.paused { "Resume" } else { "Pause" };
+        if ui.add_enabled(open > 0, egui::Button::new(label)).clicked() {
+            if s.paused {
+                if let Err(e) = store::set_paused(false) {
+                    self.error = Some(format!("{e:#}"));
+                }
+            } else {
+                self.confirm_pause = true;
+            }
+        }
+        if ui.button("Open folder").clicked() {
+            let _ = std::fs::create_dir_all(&s.models_dir);
+            let _ = open::that_detached(&s.models_dir);
+        }
+        if ui.button("Settings").clicked() {
+            self.settings = Some(SettingsDialog::new());
+        }
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
@@ -854,6 +903,8 @@ impl SettingsDialog {
             ui.set_width(580.0);
             ui.label(RichText::new("Settings").size(18.0).strong());
             ui.add_space(6.0);
+            let screen = ui.ctx().content_rect();
+            egui::ScrollArea::vertical().max_height((screen.height() - 190.0).max(150.0)).show(ui, |ui| {
             ui.label("Models go to");
             ui.horizontal(|ui| {
                 if ui.button("Browse").clicked()
@@ -910,6 +961,7 @@ impl SettingsDialog {
                 }
             });
             ui.label(RichText::new(format!("Command: \"{cli}\" mcp")).color(DIM).small());
+            });
             if !self.message.is_empty() {
                 ui.label(RichText::new(&self.message).color(AMBER));
             }
@@ -966,57 +1018,65 @@ impl AppsDialog {
         }
         let mut close = false;
         let m = egui::Modal::new(egui::Id::new("apps")).frame(dialog_frame(ctx)).show(ctx, |ui| {
-            ui.set_width(860.0);
+            let screen = ui.ctx().content_rect();
+            let full = (screen.width() - 80.0).min(860.0);
+            ui.set_width(full);
             ui.label(RichText::new("Apps for running AI models offline").size(18.0).strong());
             ui.label(RichText::new("Each comes straight from its makers. Tick the systems you want it for.").color(DIM));
             ui.add_space(6.0);
-            for (n, app) in apps::APPS.iter().enumerate() {
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.set_width(330.0);
-                        ui.label(RichText::new(app.name).strong());
-                        ui.add(egui::Label::new(RichText::new(app.about).color(DIM).small()).wrap());
-                    });
-                    let listed = self.have.iter().any(|h| h.0 == app.name);
-                    if listed {
-                        ui.label(RichText::new("In your list").color(GREEN));
-                    } else {
-                        for (k, (_, label)) in apps::PLATFORMS.iter().enumerate() {
-                            ui.checkbox(&mut self.platforms[n][k], *label);
+            egui::ScrollArea::vertical().max_height((screen.height() - 340.0).max(120.0)).show(ui, |ui| {
+                for (n, app) in apps::APPS.iter().enumerate() {
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width((full - 520.0).clamp(200.0, 330.0));
+                            ui.label(RichText::new(app.name).strong());
+                            ui.add(egui::Label::new(RichText::new(app.about).color(DIM).small()).wrap());
+                        });
+                        let listed = self.have.iter().any(|h| h.0 == app.name);
+                        if listed {
+                            ui.label(RichText::new("In your list").color(GREEN));
+                        } else {
+                            for (k, (_, label)) in apps::PLATFORMS.iter().enumerate() {
+                                ui.checkbox(&mut self.platforms[n][k], *label);
+                            }
                         }
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if let Some(h) = self.have.iter_mut().find(|h| h.0 == app.name) {
-                            if let Some(mode) = &mut h.1 {
-                                let before = *mode;
-                                mode_choice(ui, app.name, mode);
-                                if *mode != before
-                                    && let Err(e) = store::set_update_mode(app.name, *mode)
-                                {
-                                    self.message = format!("{e:#}");
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if let Some(h) = self.have.iter_mut().find(|h| h.0 == app.name) {
+                                if let Some(mode) = &mut h.1 {
+                                    let before = *mode;
+                                    short_mode_choice(ui, app.name, mode);
+                                    if *mode != before
+                                        && let Err(e) = store::set_update_mode(app.name, *mode)
+                                    {
+                                        self.message = format!("{e:#}");
+                                    }
+                                }
+                            } else if matches!(&self.busy, Some((b, _)) if *b == n) {
+                                ui.spinner();
+                            } else {
+                                let any = self.platforms[n].iter().any(|t| *t);
+                                if ui.add_enabled(any && self.busy.is_none(), egui::Button::new("Add")).clicked() {
+                                    let chosen: Vec<&'static str> = apps::PLATFORMS
+                                        .iter()
+                                        .zip(self.platforms[n])
+                                        .filter(|(_, t)| *t)
+                                        .map(|(p, _)| p.0)
+                                        .collect();
+                                    let keep = self.updates;
+                                    let (tx, rx) = channel();
+                                    std::thread::spawn(move || {
+                                        let r = ai_downloader::runtime().block_on(apps::prepare(&apps::APPS[n], &chosen, keep));
+                                        let _ = tx.send(r.map_err(|e| format!("{e:#}")));
+                                    });
+                                    self.busy = Some((n, rx));
+                                    self.message = format!("Looking up the newest {}...", app.name);
                                 }
                             }
-                        } else if matches!(&self.busy, Some((b, _)) if *b == n) {
-                            ui.spinner();
-                        } else {
-                            let any = self.platforms[n].iter().any(|t| *t);
-                            if ui.add_enabled(any && self.busy.is_none(), egui::Button::new("Add")).clicked() {
-                                let chosen: Vec<&'static str> =
-                                    apps::PLATFORMS.iter().zip(self.platforms[n]).filter(|(_, t)| *t).map(|(p, _)| p.0).collect();
-                                let keep = self.updates;
-                                let (tx, rx) = channel();
-                                std::thread::spawn(move || {
-                                    let r = ai_downloader::runtime().block_on(apps::prepare(&apps::APPS[n], &chosen, keep));
-                                    let _ = tx.send(r.map_err(|e| format!("{e:#}")));
-                                });
-                                self.busy = Some((n, rx));
-                                self.message = format!("Looking up the newest {}...", app.name);
-                            }
-                        }
+                        });
                     });
-                });
-            }
+                }
+            });
             ui.separator();
             ui.horizontal(|ui| {
                 ui.label("When a new version comes out");
@@ -1043,6 +1103,15 @@ impl AppsDialog {
 /// A drop-down for what happens with new versions.
 fn mode_choice(ui: &mut egui::Ui, id: &str, mode: &mut store::Mode) {
     egui::ComboBox::from_id_salt(id).selected_text(mode.label()).width(330.0).show_ui(ui, |ui| {
+        for m in store::Mode::ALL {
+            ui.selectable_value(mode, m, m.label());
+        }
+    });
+}
+
+/// A narrower drop-down, for the rows of the Apps window.
+fn short_mode_choice(ui: &mut egui::Ui, id: &str, mode: &mut store::Mode) {
+    egui::ComboBox::from_id_salt(id).selected_text(mode.short()).width(200.0).show_ui(ui, |ui| {
         for m in store::Mode::ALL {
             ui.selectable_value(mode, m, m.label());
         }
