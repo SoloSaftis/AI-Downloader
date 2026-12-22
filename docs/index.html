@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Downloader: a simple download manager for AI models</title>
+<meta name="description" content="Paste a link, choose the files you want, and AI Downloader fetches AI models in the background, even for days. Window, tray icon, command line and MCP server, for Windows and Linux.">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="#"><img src="icon.svg" alt="" width="28" height="28">AI Downloader</a>
+  <nav aria-label="On this page">
+    <a href="#what">What it does</a>
+    <a href="#assistants">For AI assistants</a>
+    <a href="#start">Get it</a>
+    <a href="https://github.com/SoloSaftis/AI-Downloader">GitHub</a>
+  </nav>
+</header>
+
+<main>
+  <section class="hero">
+    <p class="kicker">Version 0.4.0 · Windows and Linux · MIT licence</p>
+    <h1>Big model files,<br>downloaded while you get on with things.</h1>
+    <p class="lead">AI Downloader is a simple download manager for AI models. Paste a link, choose the files you want, and it downloads in the background, even for days, while the computer stays awake. It has a window, a tray icon, a command line and an MCP server, so AI assistants can use it too.</p>
+    <p class="actions">
+      <a class="button main" href="https://github.com/SoloSaftis/AI-Downloader/releases/latest">Download</a>
+      <a class="button" href="https://github.com/SoloSaftis/AI-Downloader">See the source</a>
+    </p>
+    <figure class="shot">
+      <img src="screenshot.png" width="1774" height="1044" alt="The AI Downloader window: three models in the list, one downloading and two waiting, with the speed, time left and free disk space at the top.">
+      <figcaption>The download list: speed, time left for each download, and free disk space.</figcaption>
+    </figure>
+  </section>
+
+  <section id="what" class="band">
+    <h2>What it does</h2>
+    <div class="grid">
+      <article>
+        <h3>Browse and pick</h3>
+        <p>Search Hugging Face from the app, sorted by trending, downloads, likes or newest. When a model comes in several sizes, nothing is ticked at first, so you choose the one that fits your memory.</p>
+      </article>
+      <article>
+        <h3>Links from many places</h3>
+        <p>Hugging Face models and datasets (and mirrors like hf-mirror.com), ModelScope, Civitai, GitHub releases, or a direct link to any file.</p>
+      </article>
+      <article>
+        <h3>Carries on where it stopped</h3>
+        <p>Files resume after a lost connection, a restart, or Pause and Resume. A few files download at once, and the next one starts when one is nearly done.</p>
+      </article>
+      <article>
+        <h3>Checked, then kept</h3>
+        <p>Every file is checked against the SHA-256 the site publishes, when it publishes one. Files are written as <code>name.part</code> and renamed only once they are complete and checked.</p>
+      </article>
+      <article>
+        <h3>Lives in the tray</h3>
+        <p>Closing the window keeps it running and the tray tooltip shows the progress. It keeps the computer awake while it downloads (the screen can still turn off) and starts again when you sign in.</p>
+      </article>
+      <article>
+        <h3>Apps and new versions</h3>
+        <p>Get Ollama, LM Studio, llama.cpp, Jan, KoboldCpp and ArtCraft straight from their makers. Apps and any download you choose look for a new version twice a day; you pick what happens then.</p>
+      </article>
+    </div>
+  </section>
+
+  <section id="assistants" class="split">
+    <div>
+      <h2>Your AI assistants can use it too</h2>
+      <p><code>ai-downloader-cli mcp</code> is an MCP server over stdio. Settings has ready-made setup lines to copy for Claude Code and other clients. Downloads an assistant adds show up in the window as well.</p>
+    </div>
+    <ul class="checks">
+      <li>Its tools list, search, inspect and add downloads, pause and resume them, and add and update apps.</li>
+      <li>The window, the tray, the command line and the MCP server all share one download list.</li>
+      <li>For gated models it uses the token of the site the link points to, and only sends it to that site.</li>
+      <li>GGUF models can be linked into LM Studio's models folder, without a second copy.</li>
+    </ul>
+  </section>
+
+  <section id="start" class="band">
+    <h2>Get it</h2>
+    <ol class="steps">
+      <li><b>Download</b> <code>ai-downloader-windows-x64.zip</code> or <code>ai-downloader-linux-x64.tar.gz</code> from the <a href="https://github.com/SoloSaftis/AI-Downloader/releases/latest">latest release</a> and check it against <code>SHA256SUMS</code>.</li>
+      <li><b>Windows:</b> unzip it anywhere, for example in <code>C:\Program Files\AI Downloader</code>, and start <code>ai-downloader.exe</code>. <b>Linux:</b> unpack it and run <code>./install.sh</code>, which puts AI Downloader in your app menu.</li>
+      <li><b>Press Browse models</b> or <b>Add download</b>, tick the files you want and press <b>Add</b>. Models go to <code>AI-Models</code> in your home folder unless you change it in Settings.</li>
+    </ol>
+    <p class="muted">On Linux it needs GTK 3 and a tray (AppIndicator) library, which most desktops have. On GNOME, the tray icon needs the "AppIndicator and KStatusNotifierItem Support" extension; without a tray, closing the window just closes it, and downloads carry on either way.</p>
+  </section>
+
+  <section class="split">
+    <div>
+      <h2>Licence</h2>
+      <p>AI Downloader is open source under the MIT licence. You may use, change and share it freely, as long as the licence text goes with it.</p>
+    </div>
+    <p class="actions end"><a class="button" href="https://github.com/SoloSaftis/AI-Downloader/blob/main/LICENSE">Read the licence</a></p>
+  </section>
+</main>
+
+<footer>
+  <p>AI Downloader by SoloSaftis · <a href="https://github.com/SoloSaftis/AI-Downloader">GitHub</a> · <a href="https://github.com/SoloSaftis/AI-Downloader/issues">Report a problem</a></p>
+  <p class="muted">Hugging Face, ModelScope, Civitai, GitHub, Ollama, LM Studio, llama.cpp, Jan, KoboldCpp, ArtCraft and Claude Code are names of their makers; AI Downloader is not made by them.</p>
+</footer>
+</body>
+</html>
